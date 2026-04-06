@@ -10,8 +10,8 @@ echo "=================================================="
 # Check if we're in an existing repo or need to clone
 if [ -d ".git" ]; then
     echo "📁 Existing repository detected. Pulling latest changes..."
-    git checkout photo-video-voice
-    git pull origin photo-video-voice
+    git checkout main
+    git pull origin main
     echo "✅ Repository updated successfully"
 else
     echo "❌ Error: Not in a git repository"
@@ -19,15 +19,15 @@ else
     echo "Please run one of these commands first:"
     echo ""
     echo "Option 1 - Clone the repository:"
-    echo "  git clone -b photo-video-voice https://github.com/maccorless/dynamic-photo-slideshow.git"
+    echo "  git clone -b main https://github.com/maccorless/dynamic-photo-slideshow.git"
     echo "  cd dynamic-photo-slideshow"
     echo "  ./deploy.sh"
     echo ""
     echo "Option 2 - If you already have the files, initialize git:"
     echo "  git init"
     echo "  git remote add origin https://github.com/maccorless/dynamic-photo-slideshow.git"
-    echo "  git fetch origin photo-video-voice"
-    echo "  git checkout photo-video-voice"
+    echo "  git fetch origin main"
+    echo "  git checkout main"
     echo ""
     exit 1
 fi

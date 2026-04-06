@@ -7,6 +7,7 @@
   "show_countdown_timer": true,
   "show_date_overlay": true,
   "show_location_overlay": true,
+  "OVERLAY_FONT_SIZE": 36,
   "TRANSITION_EFFECT": "fade",
   "TRANSITION_DURATION": 500,
 

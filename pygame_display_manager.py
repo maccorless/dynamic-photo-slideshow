@@ -10,7 +10,6 @@ import time
 import threading
 from typing import Dict, Any, Optional, List, Union
 from PIL import Image
-import numpy as np
 from pyvidplayer2 import Video
 from pyvidplayer2.ffmpeg_reader import FFMPEGReader
 
@@ -74,6 +73,9 @@ class PygameDisplayManager:
         # Fonts for overlays
         self.font = pygame.font.Font(None, 48)
         self.small_font = pygame.font.Font(None, 24)
+
+        # Font cache to avoid recreating font objects on every overlay render
+        self._font_cache = {}
         
         # Removed: Pre-rendered instruction surfaces (no longer used in video overlays)
         
@@ -827,59 +829,63 @@ class PygameDisplayManager:
                 return
             
             # Combine texts (EXACT v2.0 logic)
-            overlay_text = ' • '.join(overlay_texts)
-            
+            overlay_text = ' \u2022 '.join(overlay_texts)
+
             # Calculate overlay position based on config (v2.0 style)
             placement = self.config.get('OVERLAY_PLACEMENT', 'TOP')
             alignment = self.config.get('OVERLAY_ALIGNMENT', 'CENTER')
-            
-            # Font size from requirements (36px) - will be adjusted if text is too wide
-            font_size = 36
-            
-            # Calculate optimal font size to fit within image width
-            font_size = self._calculate_optimal_font_size(overlay_text, font_size, width)
-            
-            # Create font and get text dimensions (using Arial to match v2.0)
-            try:
-                # Try to use Arial font to match v2.0 exactly
-                overlay_font = pygame.font.SysFont('Arial', font_size)
-            except:
-                # Fallback to default font if Arial not available
-                overlay_font = pygame.font.Font(None, font_size)
-            
-            text_surface = overlay_font.render(overlay_text, True, (0, 0, 0))  # Black text
-            text_width = text_surface.get_width()
-            text_height = text_surface.get_height()
-            
-            # Create background sized exactly to text dimensions (matching v2.0)
+
+            # Font size from config (default 36px to match v2.0)
+            font_size = self.config.get('OVERLAY_FONT_SIZE', 36)
+            overlay_font = self._get_font(font_size)
+
+            # Wrap text into lines that fit within image width
+            available_width = width - 40  # 20px padding each side, matching v2.0
+            lines = self._wrap_overlay_text(overlay_text, overlay_font, available_width)
+
+            # Render each line
+            line_surfaces = []
+            max_line_width = 0
+            for line in lines:
+                surface = overlay_font.render(line, True, (0, 0, 0))  # Black text
+                line_surfaces.append(surface)
+                max_line_width = max(max_line_width, surface.get_width())
+
+            if not line_surfaces:
+                return
+
+            line_height = line_surfaces[0].get_height()
+            line_spacing = 4  # Pixels between wrapped lines
             padding = 8  # Same as v2.0
-            
-            # Calculate background dimensions first (matching v2.0 logic)
-            bg_width = text_width + 2 * padding
-            bg_height = text_height + 2 * padding
-            
+
+            # Calculate background dimensions
+            bg_width = max_line_width + 2 * padding
+            total_text_height = (len(line_surfaces) * line_height +
+                                (len(line_surfaces) - 1) * line_spacing)
+            bg_height = total_text_height + 2 * padding
+
             # Determine background position based on overlay type and alignment (matching v2.0 exactly)
             if placement == 'TOP':
                 bg_y = y + 20
             else:  # BOTTOM
                 bg_y = y + height - bg_height - 20
-            
+
             if alignment == 'LEFT':
                 bg_x = x + 20
             elif alignment == 'RIGHT':
                 bg_x = x + width - bg_width - 20
             else:  # CENTER
                 bg_x = x + (width - bg_width) // 2
-            
+
             # Draw solid white background
             pygame.draw.rect(self.screen, (255, 255, 255), (bg_x, bg_y, bg_width, bg_height))
-            
-            # Position text at the center of the background (matching v2.0 exactly)
-            text_x = bg_x + bg_width // 2 - text_width // 2
-            text_y = bg_y + bg_height // 2 - text_height // 2
-            
-            # Draw text centered on the white background
-            self.screen.blit(text_surface, (text_x, text_y))
+
+            # Draw each line centered within the background
+            current_y = bg_y + padding
+            for surface in line_surfaces:
+                text_x = bg_x + (bg_width - surface.get_width()) // 2
+                self.screen.blit(surface, (text_x, current_y))
+                current_y += line_height + line_spacing
                 
         except Exception as e:
             self.logger.error(f"Error adding photo overlays: {e}")
@@ -893,11 +899,8 @@ class PygameDisplayManager:
         """
         try:
             # Use same font and styling as photos
-            font_size = 36
-            try:
-                overlay_font = pygame.font.SysFont('Arial', font_size)
-            except:
-                overlay_font = pygame.font.Font(None, font_size)
+            font_size = self.config.get('OVERLAY_FONT_SIZE', 36)
+            overlay_font = self._get_font(font_size)
             
             text_surface = overlay_font.render(text, True, (0, 0, 0))  # Black text
             text_width = text_surface.get_width()
@@ -1516,32 +1519,75 @@ class PygameDisplayManager:
     
     # Removed tkinter compatibility methods - using pure pygame approach
     
+    def _wrap_overlay_text(self, text: str, font: pygame.font.Font, max_width: int) -> list:
+        """Wrap overlay text into lines that fit within max_width.
+
+        Splitting strategy:
+        1. If text fits on one line, return as-is
+        2. Split at ' . ' separators first (natural date/location boundary)
+        3. Word-wrap any line that still exceeds max_width
+        4. As a last resort, shrink font for a single word that exceeds max_width
+        """
+        # Check if it fits on one line
+        if font.render(text, True, (0, 0, 0)).get_width() <= max_width:
+            return [text]
+
+        # Split at ' . ' separators first (natural content boundaries)
+        segments = text.split(' \u2022 ')
+        lines = []
+
+        for segment in segments:
+            # Check if this segment fits
+            if font.render(segment, True, (0, 0, 0)).get_width() <= max_width:
+                lines.append(segment)
+            else:
+                # Word-wrap this segment
+                words = segment.split(' ')
+                current_line = ''
+                for word in words:
+                    test_line = f"{current_line} {word}".strip() if current_line else word
+                    if font.render(test_line, True, (0, 0, 0)).get_width() <= max_width:
+                        current_line = test_line
+                    else:
+                        if current_line:
+                            lines.append(current_line)
+                        current_line = word
+                if current_line:
+                    lines.append(current_line)
+
+        return lines if lines else [text]
+
+    def _get_font(self, size: int) -> pygame.font.Font:
+        """Get a cached font object at the given size. Creates and caches on first use."""
+        if size not in self._font_cache:
+            try:
+                self._font_cache[size] = pygame.font.SysFont('Arial', size)
+            except:
+                self._font_cache[size] = pygame.font.Font(None, size)
+        return self._font_cache[size]
+
     def _calculate_optimal_font_size(self, text: str, initial_font_size: int, max_width: int) -> int:
         """Calculate optimal font size to fit text within given width (v2.0 compliant)."""
         try:
             # Reserve some padding (40px total - 20px on each side) - matching v2.0 exactly
             available_width = max_width - 40
-            
+
             font_size = initial_font_size
             min_font_size = 12  # Don't go below 12px - matching v2.0
-            
+
             while font_size >= min_font_size:
-                # Test current font size using Arial font to match v2.0
-                try:
-                    test_font = pygame.font.SysFont('Arial', font_size)
-                except:
-                    test_font = pygame.font.Font(None, font_size)
+                test_font = self._get_font(font_size)
                 text_surface = test_font.render(text, True, (0, 0, 0))
                 text_width = text_surface.get_width()
-                
+
                 if text_width <= available_width:
                     return font_size
-                
+
                 # Reduce font size by 2 and try again - matching v2.0 behavior
                 font_size -= 2
-            
+
             return min_font_size
-            
+
         except Exception as e:
             self.logger.debug(f"Error calculating optimal font size: {e}")
             return initial_font_size

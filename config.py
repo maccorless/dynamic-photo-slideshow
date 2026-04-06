@@ -68,6 +68,7 @@ class SlideshowConfig:
         "show_countdown_timer": True,
         "show_date_overlay": True,
         "show_location_overlay": True,
+        "OVERLAY_FONT_SIZE": 36,  # Font size for date/location overlay (12-120)
         
         # Test/Debug settings
         'video_test_mode': False  # If True, only shows videos in rotation for testing
@@ -140,7 +141,7 @@ class SlideshowConfig:
                 except ValueError:
                     return False
             return False
-        elif key in ["FORCE_CACHE_REFRESH", "DEBUG_SCALING", "LOGGING_VERBOSE", "portrait_pairing"]:
+        elif key in ["FORCE_CACHE_REFRESH", "DEBUG_SCALING", "LOGGING_VERBOSE", "PORTRAIT_PHOTO_PAIRING"]:
             return isinstance(value, bool)
         elif key == "album_name":
             return isinstance(value, str)
@@ -152,6 +153,8 @@ class SlideshowConfig:
                      "min_fallback_photos", "progress_log_interval", "download_batch_size",
                      "cache_refresh_check_interval"]:
             return isinstance(value, int) and value > 0
+        elif key == "OVERLAY_FONT_SIZE":
+            return isinstance(value, int) and 12 <= value <= 120
         elif key == "max_year_percentage":
             return isinstance(value, (int, float)) and 0 < value <= 1
         

@@ -8,7 +8,7 @@ SpeechRecognition>=3.14.0
 # Removed: opencv-python-headless (bundles duplicate libSDL2 on macOS, conflicts with pygame-ce
 #   and causes video distortion. pyvidplayer2 falls back to ffmpeg, video_manager uses moviepy.)
 moviepy>=1.0.3
-imageio>=2.31.0
+imageio>=2.31.0  # Transitive dep of moviepy - pinned explicitly to prevent version drift
 # Pygame display dependencies
 pygame-ce>=2.5.5  # Community Edition - drop-in replacement for pygame with DIRECTION_LTR support
 pyvidplayer2>=0.9.18

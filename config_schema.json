@@ -45,6 +45,16 @@
           "default": true,
           "requires_restart": false
         },
+        "OVERLAY_FONT_SIZE": {
+          "type": "integer",
+          "label": "Overlay Font Size",
+          "description": "Font size for date/location overlay text. Increase for readability from a distance. Text wraps to multiple lines if needed.",
+          "default": 36,
+          "min": 12,
+          "max": 120,
+          "unit": "px",
+          "requires_restart": false
+        },
         "TRANSITION_EFFECT": {
           "type": "enum",
           "label": "Transition Effect",

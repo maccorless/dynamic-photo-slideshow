@@ -873,62 +873,8 @@ class SlideshowController:
     
     # REMOVED: _handle_portrait_photo_display - dead code, replaced by _create_slide_from_photo()
     
-    def _display_photo_pair(self, photo: Dict[str, Any], photo_index: int, 
-                           second_photo: Dict[str, Any], second_photo_index: int, photo_count: int) -> None:
-        """Display a pair of photos/videos with mixed content support."""
-        photo_pair = [photo, second_photo]
-        
-        self.logger.info(f"Displaying photo pair: {photo.get('filename', 'Unknown')}, {second_photo.get('filename', 'Unknown')} ({photo_index+1}, {second_photo_index+1} of {photo_count})")
-        self.current_photo_pair = photo_pair
-        
-        # Calculate slideshow timer for this composition
-        self.slideshow_timer = self._calculate_slideshow_timer(photo_pair)
-        self.logger.info(f"Photo pair slideshow_timer calculated: {self.slideshow_timer}s")
-        
-        # Only assign new slide ID if not navigating through history
-        if self.history_position == -1:
-            self.current_slide_id += 1
-            slide_id = self.current_slide_id
-        else:
-            # When navigating history, use a unique slide ID but don't increment counter
-            slide_id = self.current_slide_id + 1000 + self.history_position
-        
-        # Clear countdown immediately when slide changes to prevent stale display
-        if hasattr(self.display_manager, 'clear_countdown_timer'):
-            self.display_manager.clear_countdown_timer()
-        
-        # Check for mixed content (photo + video)
-        photo_is_video = self._is_video_content(photo)
-        second_is_video = self._is_video_content(second_photo)
-        
-        if photo_is_video or second_is_video:
-            # Handle mixed content - display video first, then photo
-            self.logger.info(f"[TRACE-MIXED] Mixed content detected - photo_is_video: {photo_is_video}, second_is_video: {second_is_video}")
-            if photo_is_video:
-                location_string = self._get_location_string(photo)
-                self.logger.info(f"[TRACE-MIXED] About to call _display_video_content with WRONG parameters: photo, {photo_index}, {photo_count}, '{location_string}'")
-                self._display_video_content(photo, photo_index, photo_count, location_string)
-                self.logger.info(f"[TRACE-MIXED] _display_video_content call completed (or failed)")
-            else:
-                location_string = self._get_location_string(second_photo)
-                self.logger.info(f"[TRACE-MIXED] About to call _display_video_content with WRONG parameters: second_photo, {second_photo_index}, {photo_count}, '{location_string}'")
-                self._display_video_content(second_photo, second_photo_index, photo_count, location_string)
-                self.logger.info(f"[TRACE-MIXED] _display_video_content call completed (or failed)")
-        else:
-            # Both are images, display as pair
-            location_string = self._get_location_string(photo)
-            self.logger.info(f"Calling display_photo with slideshow_timer: {self.slideshow_timer}")
-            self.display_manager.display_photo(photo_pair, location_string, self.slideshow_timer)
-            
-            # Start timer immediately after display
-            self.logger.info(f"[PHOTO-PAIR] Starting timer after photo pair display, slide_id: {slide_id}")
-            self._start_timer()
-        
-        self._update_recent_photos([photo, second_photo])
-        
-        if self.history_position == -1:
-            self._add_to_history((photo_index, second_photo_index))
-    
+    # REMOVED: _display_photo_pair - dead code, replaced by _display_portrait_pair_content()
+
     # REMOVED: _display_single_photo - dead code, replaced by _display_single_photo_content()
     
     def _is_video_content(self, content: Dict[str, Any]) -> bool:
@@ -949,20 +895,7 @@ class SlideshowController:
     
     # Old duplicate method removed - using new unified _display_video_content method above
     
-    def _display_photo_content(self, photo: Dict[str, Any], photo_index: int, photo_count: int, location_string: str) -> None:
-        """Display photo content (original behavior)."""
-        self.current_interval = self.slideshow_timer
-        
-        self.display_manager.display_photo(photo, location_string, self.slideshow_timer)
-        
-        # Start timer immediately after display
-        self.logger.info(f"[PHOTO-CONTENT] Starting timer after photo content display, slide_id: {self.current_slide_id}")
-        self._start_timer()
-        
-        # Update recent photos and history
-        self._update_recent_photos([photo])
-        if self.history_position == -1:
-            self._add_to_history(photo_index)
+    # REMOVED: _display_photo_content - dead code, replaced by _display_single_photo_content()
     
     def _create_video_overlays(self, video: Dict[str, Any], video_index: int, total_count: int, location_string: str) -> List[Dict[str, Any]]:
         """Create overlay information for video display (matching photo overlay format)."""
@@ -1179,11 +1112,7 @@ class SlideshowController:
         
         self.logger.debug(f"Added slide to history. History length: {len(self.slide_history)}, type: {slide['type']}")
     
-    def _add_to_history(self, photo_data) -> None:
-        """Legacy method - kept for compatibility during transition."""
-        # This method is deprecated but kept to avoid breaking existing code
-        # New code should use _add_slide_to_history instead
-        pass
+    # REMOVED: _add_to_history - dead code, replaced by _add_slide_to_history()
     
     def _navigate_to_random(self) -> None:
         """Navigate to a new random slide (exit history mode)."""
@@ -1322,42 +1251,7 @@ class SlideshowController:
             slide = self._get_current_slide()
             self._display_slide(slide)
     
-    def _start_timer(self) -> None:
-        """Start unified timer for both countdown display and auto-advance."""
-        if not self.is_playing:
-            return
-        
-        self.timer_id_counter += 1
-        timer_id = self.timer_id_counter
-        self.logger.info(f"[TIMER-{timer_id}] Starting unified timer - slideshow_timer: {self.slideshow_timer}s, active_threads: {self.active_countdown_threads}")
-        
-        # Stop any existing timer using new timer manager
-        if self.current_timer_manager:
-            self.current_timer_manager.cancel_all_timers()
-        
-        # Clear any existing countdown display before starting new timer
-        if hasattr(self.display_manager, 'clear_countdown_timer'):
-            self.display_manager.clear_countdown_timer()
-        elif hasattr(self.display_manager, 'show_countdown'):
-            self.display_manager.show_countdown(0)
-        
-        # Capture start time once for unified timing
-        start_time = time.time()
-        self.last_advance_time = start_time
-        self.logger.info(f"[TIMER-{timer_id}] Set last_advance_time: {start_time}")
-        
-        # Determine slide_id based on navigation state
-        if self.history_position == -1:
-            slide_id = self.current_slide_id
-        else:
-            slide_id = self.current_slide_id + 1000 + self.history_position
-        
-        # Store which slide this timer belongs to
-        setattr(self, f'_timer_{timer_id}_slide_id', slide_id)
-        self.logger.info(f"[TIMER-{timer_id}] Associated with slide {slide_id}")
-        
-        # Start unified countdown timer that handles both display and auto-advance
-        self._start_countdown_timer(timer_id)
+    # REMOVED: _start_timer - dead code, replaced by SlideTimerManager (_create_slide_timer_manager / _start_timer_manager)
     
     # REMOVED: _start_main_timer_only - dead code, replaced by _start_slide_timer()
     
