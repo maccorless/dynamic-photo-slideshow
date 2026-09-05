@@ -155,13 +155,16 @@ class LocationService:
         if city:
             location_parts.append(city)
         
-        state = (address.get('state') or 
-                address.get('province') or 
-                address.get('region'))
-        
-        if state:
-            location_parts.append(state)
-        
+        country_code = address.get('country_code', '').lower()
+
+        # Skip state for US locations — city alone is sufficient
+        if country_code != 'us':
+            state = (address.get('state') or
+                     address.get('province') or
+                     address.get('region'))
+            if state:
+                location_parts.append(state)
+
         country = address.get('country')
         if country:
             location_parts.append(country)

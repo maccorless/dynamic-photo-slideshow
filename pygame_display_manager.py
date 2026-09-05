@@ -36,6 +36,7 @@ class PygameDisplayManager:
         self.screen_height = 0
         self.running = False
         self.pending_callbacks = []
+        pygame.init()
         info = pygame.display.Info()
         self.screen_width = info.current_w
         self.screen_height = info.current_h
@@ -664,7 +665,7 @@ class PygameDisplayManager:
             
             # Format date if available and enabled (EXACT v2.0 logic)
             if self.config.get('show_date_overlay', True) and photo_data.get('date_taken'):
-                date_str = photo_data['date_taken'].strftime('%B %d, %Y')
+                date_str = photo_data['date_taken'].strftime('%d-%b-%y')
                 overlay_texts.append(date_str)
             
             # Add location if available and enabled
