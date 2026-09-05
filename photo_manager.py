@@ -267,6 +267,11 @@ class PhotoManager:
                     try:
                         person_photos = self.photos_db.photos(persons=[person_name.strip()])
                         filtered_photos.extend(person_photos)
+
+                        # DIAGNOSTIC: Count videos vs photos with person tag
+                        videos_with_tag = [p for p in person_photos if p.ismovie]
+                        photos_with_tag = [p for p in person_photos if not p.ismovie]
+                        self.logger.info(f"Person '{person_name}': {len(person_photos)} total items ({len(photos_with_tag)} photos, {len(videos_with_tag)} videos)")
                         self.logger.debug(f"Found {len(person_photos)} photos with person '{person_name}'")
                     except (OSError, AttributeError, ValueError) as e:
                         self.logger.warning(f"Error searching for person '{person_name}': {e}")
@@ -317,10 +322,15 @@ class PhotoManager:
             if self.config.get('shuffle_photos', True):
                 random.shuffle(photos)
                 self.logger.debug(f"Using all {len(photos)} photos in random order")
-            
+
             if log_search:
                 matched_count = len(all_photos)
+                # DIAGNOSTIC: Count final videos vs photos after all filtering
+                final_videos = [p for p in photos if p.get('media_type') == 'video']
+                final_images = [p for p in photos if p.get('media_type') == 'image']
+                final_live = [p for p in photos if p.get('media_type') == 'live_photo']
                 self.logger.info(f"Filter results: {matched_count} items matched filters, {len(photos)} loaded ({rejected_count} rejected)")
+                self.logger.info(f"Final media breakdown: {len(final_images)} images, {len(final_videos)} videos, {len(final_live)} live photos")
             
             # Clear any existing cache and force fresh load
             old_cache_count = len(self.photos_cache) if self.photos_cache else 0
@@ -468,15 +478,15 @@ class PhotoManager:
             except (AttributeError, TypeError):
                 pass  # GPS not available
 
-            # Handle videos that need to be exported from Apple Photos
+            # Handle media that needs to be exported from Apple Photos (iCloud)
             if not photo_data['path'] or photo_data['path'] == '':
-                if media_type == 'video' and hasattr(photo, 'export'):
-                    # For videos without direct paths, we'll handle export during display
+                if hasattr(photo, 'export'):
+                    # For media without direct paths, we'll handle export during display
                     photo_data['needs_export'] = True
                     photo_data['osxphoto_object'] = photo  # Store reference for export
-                    self.logger.debug(f"Video needs export: {photo_data.get('filename', 'unknown')}")
+                    self.logger.debug(f"{media_type} needs export from iCloud: {photo_data.get('filename', 'unknown')}")
                 else:
-                    self.logger.debug(f"Rejecting photo due to missing path: {photo_data.get('filename', 'unknown')}")
+                    self.logger.debug(f"Rejecting {media_type} due to missing path and no export capability: {photo_data.get('filename', 'unknown')}")
                     return None
 
             return photo_data
@@ -762,4 +772,68 @@ class PhotoManager:
                 
         except Exception as e:
             self.logger.error(f"Error exporting video {photo_data.get('filename', 'unknown')}: {e}")
+            return None
+
+    def export_image_if_needed(self, photo_data: Dict[str, Any]) -> Optional[str]:
+        """Export an image from Apple Photos if it needs export (iCloud)."""
+        if not photo_data.get('needs_export'):
+            return photo_data.get('path')
+        if not photo_data.get('osxphoto_object'):
+            self.logger.error(f"No osxphoto_object found in photo data")
+            return None
+
+        try:
+            import os
+            import hashlib
+
+            osxphoto = photo_data['osxphoto_object']
+
+            # Create persistent cache directory for image exports
+            cache_dir = os.path.join(os.path.expanduser('~'), '.photo_slideshow_cache', 'images')
+            os.makedirs(cache_dir, exist_ok=True)
+
+            # Generate cache filename based on photo UUID
+            photo_uuid = photo_data.get('uuid', '')
+            if not photo_uuid:
+                # Fallback to filename hash if no UUID
+                filename = photo_data.get('filename', 'unknown')
+                photo_uuid = hashlib.md5(filename.encode()).hexdigest()
+
+            # Determine file extension from original filename
+            original_filename = photo_data.get('filename', 'photo.jpg')
+            file_ext = os.path.splitext(original_filename)[1] or '.jpg'
+
+            # Check if already cached
+            cached_path = os.path.join(cache_dir, f"{photo_uuid}{file_ext}")
+            if os.path.exists(cached_path) and os.path.getsize(cached_path) > 0:
+                self.logger.debug(f"Using cached image: {cached_path}")
+                photo_data['path'] = cached_path
+                photo_data['needs_export'] = False
+                return cached_path
+
+            # Export with timing measurement
+            import time
+            start_time = time.time()
+            self.logger.info(f"Exporting image from iCloud: {photo_data.get('filename', 'unknown')}...")
+
+            # Export to cache directory with UUID filename
+            export_paths = osxphoto.export(cache_dir, filename=f"{photo_uuid}{file_ext}", overwrite=True)
+
+            export_time = time.time() - start_time
+
+            if export_paths:
+                exported_path = export_paths[0]
+                file_size = os.path.getsize(exported_path) if os.path.exists(exported_path) else 0
+                self.logger.info(f"Image exported in {export_time:.2f}s ({file_size} bytes): {exported_path}")
+
+                # Update photo_data with exported path for future use
+                photo_data['path'] = exported_path
+                photo_data['needs_export'] = False
+                return exported_path
+            else:
+                self.logger.warning(f"Failed to export image: {photo_data.get('filename', 'unknown')} - export_paths was empty")
+                return None
+
+        except Exception as e:
+            self.logger.error(f"Error exporting image {photo_data.get('filename', 'unknown')}: {e}")
             return None

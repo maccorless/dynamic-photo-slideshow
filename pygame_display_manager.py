@@ -427,24 +427,10 @@ class PygameDisplayManager:
                 video.set_volume(self.config.get('AUDIO_ENABLED', True))
             except FileNotFoundError:
                 self.logger.error(f"[VIDEO-LOAD-ERROR] Video file not found: {video_path}")
-                self._display_video_error_message(f"Video not found: {os.path.basename(video_path)}")
-                return False
+                return False  # Controller advances immediately via _schedule_advancement_on_main_thread
             except Exception as e:
-                # Log detailed error information
-                self.logger.error(f"[VIDEO-LOAD-ERROR] Failed to load video: {os.path.basename(video_path)}")
-                self.logger.error(f"[VIDEO-LOAD-ERROR] Video path: {video_path}")
-                self.logger.error(f"[VIDEO-LOAD-ERROR] Error type: {type(e).__name__}")
-                self.logger.error(f"[VIDEO-LOAD-ERROR] Error message: {str(e)}")
-                
-                # Show visual error to user
-                error_msg = f"Cannot play video: {os.path.basename(video_path)}"
-                if "codec" in str(e).lower():
-                    error_msg += " (unsupported codec)"
-                elif "format" in str(e).lower():
-                    error_msg += " (unsupported format)"
-                
-                self._display_video_error_message(error_msg)
-                return False
+                self.logger.error(f"[VIDEO-LOAD-ERROR] Failed to load video: {os.path.basename(video_path)} ({type(e).__name__}: {e})")
+                return False  # Controller advances immediately via _schedule_advancement_on_main_thread
             
             # Store video metadata for overlay positioning
             if video_metadata:

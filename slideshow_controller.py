@@ -239,8 +239,10 @@ class SlideshowController:
     def _get_video_duration(self, video_path: str) -> float:
         """Get video duration in seconds using ffprobe."""
         try:
+            import shutil
+            ffprobe_bin = shutil.which('ffprobe') or '/opt/homebrew/bin/ffprobe'
             cmd = [
-                'ffprobe', '-v', 'quiet', '-print_format', 'json', 
+                ffprobe_bin, '-v', 'quiet', '-print_format', 'json',
                 '-show_format', video_path
             ]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
@@ -655,9 +657,14 @@ class SlideshowController:
             
             self.current_photo_pair = photos
             self.logger.debug(f"Displaying portrait pair: {photos[0].get('filename', 'Unknown')}, {photos[1].get('filename', 'Unknown')}")
-            
+
+            # Export images from iCloud if needed
+            for photo in photos:
+                if photo.get('media_type') == 'image' and photo.get('needs_export'):
+                    self.photo_manager.export_image_if_needed(photo)
+
             # Slide ID already assigned during slide creation
-            
+
             # Display the photo pair
             self.display_manager.display_photo(photos, location_string, slideshow_timer)
             
@@ -680,9 +687,13 @@ class SlideshowController:
             
             self.current_photo_pair = photo
             self.logger.debug(f"Displaying single photo: {photo.get('filename', 'Unknown')}")
-            
+
+            # Export image from iCloud if needed
+            if photo.get('media_type') == 'image' and photo.get('needs_export'):
+                self.photo_manager.export_image_if_needed(photo)
+
             # Slide ID already assigned during slide creation
-            
+
             # Display the photo
             self.display_manager.display_photo(photo, location_string, slideshow_timer)
             
@@ -727,6 +738,11 @@ class SlideshowController:
                     return False
             
             if video_path:
+                # Skip immediately if file isn't on disk (iCloud-optimized / offline)
+                if not os.path.exists(video_path):
+                    self.logger.warning(f"Video file not on disk, skipping: {os.path.basename(video_path)}")
+                    return False
+
                 video_index = slide.get('photo_indices', [0])[0]
                 total_count = self.photo_manager.get_photo_count()
                 overlays = self._create_video_overlays(video, video_index, total_count, location_string)
@@ -974,7 +990,11 @@ class SlideshowController:
     def _display_photo_content(self, photo: Dict[str, Any], photo_index: int, photo_count: int, location_string: str) -> None:
         """Display photo content (original behavior)."""
         self.current_interval = self.slideshow_timer
-        
+
+        # Export image from iCloud if needed
+        if photo.get('media_type') == 'image' and photo.get('needs_export'):
+            self.photo_manager.export_image_if_needed(photo)
+
         self.display_manager.display_photo(photo, location_string, self.slideshow_timer)
         
         # Start timer immediately after display
@@ -1293,6 +1313,15 @@ class SlideshowController:
                     
                     if photo_data and hasattr(self, 'display_manager'):
                         try:
+                            # Export images from iCloud if needed
+                            if isinstance(photo_data, list):
+                                for photo in photo_data:
+                                    if photo.get('media_type') == 'image' and photo.get('needs_export'):
+                                        self.photo_manager.export_image_if_needed(photo)
+                            elif isinstance(photo_data, dict):
+                                if photo_data.get('media_type') == 'image' and photo_data.get('needs_export'):
+                                    self.photo_manager.export_image_if_needed(photo_data)
+
                             self.display_manager.display_photo(photo_data, location_string, slideshow_timer)
                         except Exception as e:
                             self.logger.error(f"Error re-displaying photo after resume: {e}")
