@@ -1019,7 +1019,7 @@ class SlideshowController:
             overlays.append({
                 'type': 'date',
                 'text': date_str,
-                'position': 'left_margin'  # Match photo overlay positioning
+                'position': 'bottom_right'  # date: bottom-right corner
             })
             self.logger.debug(f"[VIDEO-OVERLAY-CREATE] Added date overlay: {date_str}")
         else:
@@ -1030,7 +1030,7 @@ class SlideshowController:
             overlays.append({
                 'type': 'location',
                 'text': location_string,
-                'position': 'right_margin'  # Match photo overlay positioning
+                'position': 'top_center'  # location: top-center
             })
             self.logger.debug(f"[VIDEO-OVERLAY-CREATE] Added location overlay: {location_string}")
         else:
