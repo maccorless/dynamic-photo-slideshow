@@ -243,6 +243,14 @@ class SettingsWindow:
                             success = self.settings_manager.set_setting(group, setting, new_value)
                             if success:
                                 self._apply_live_setting(group, setting, new_value)
+                            else:
+                                schema = self.settings_manager.get_schema()
+                                s = schema["schema"].get(group, {}).get("settings", {}).get(setting, {})
+                                lo, hi = s.get("min", "?"), s.get("max", "?")
+                                self.logger.warning(
+                                    f"Value {new_value} rejected for {setting} (valid range: {lo}–{hi}); "
+                                    f"keeping previous value {old_value}"
+                                )
                     except (ValueError, AttributeError) as e:
                         self.logger.debug(f"Skipping widget {widget_key}: {e}")
     
@@ -375,10 +383,16 @@ class SettingsWindow:
                 # Apply live if controller is available and setting doesn't require restart
                 self._apply_live_setting(group, setting, new_value)
             else:
-                # Validation failed, restore previous value
+                # Validation failed, restore previous value and warn with valid range
                 old_value = self.settings_manager.get_setting(group, setting)
                 text_entry.set_text(str(old_value))
-                self.logger.warning(f"Invalid value for {group}.{setting}, restored to {old_value}")
+                schema = self.settings_manager.get_schema()
+                s = schema["schema"].get(group, {}).get("settings", {}).get(setting, {})
+                lo, hi = s.get("min", "?"), s.get("max", "?")
+                self.logger.warning(
+                    f"Value {new_value} out of range for {setting} (valid: {lo}–{hi}); "
+                    f"restored to {old_value}"
+                )
         except ValueError:
             # Not a valid integer, restore previous value
             old_value = self.settings_manager.get_setting(group, setting)

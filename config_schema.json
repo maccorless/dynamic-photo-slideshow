@@ -10,7 +10,7 @@
           "description": "Time in seconds to display each photo before advancing to the next slide.",
           "default": 10,
           "min": 1,
-          "max": 60,
+          "max": 3600,
           "unit": "seconds",
           "requires_restart": false
         },
@@ -27,7 +27,7 @@
           "description": "Maximum time in seconds to play each video. Videos longer than this will be cut off.",
           "default": 15,
           "min": 1,
-          "max": 60,
+          "max": 600,
           "unit": "seconds",
           "requires_restart": false
         },
