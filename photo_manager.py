@@ -5,6 +5,8 @@ Handles Apple Photos integration, album verification, photo loading, and video d
 
 import logging
 import random
+import threading
+import time
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 from datetime import datetime, timezone
@@ -41,6 +43,16 @@ class PhotoManager:
         self.photos_cache = []
         self.cache_manager = CacheManager(self.config, self.path_config)
         self.last_cache_check = None
+
+        # Daily new-photo refresh state (startup already did a full load)
+        self._refresh_interval = self.config.get('new_photo_check_interval', 86400) or 86400
+        self._next_refresh_at = time.time() + self._refresh_interval
+        self._refresh_lock = threading.Lock()
+        self._refresh_running = False
+        self._refresh_thread = None
+        self._last_refresh_check = None
+        self._newest_cache_key = None
+        self._newest_cache_value = None
         
         # Initialize video manager for v3.0 video support
         try:
@@ -572,6 +584,81 @@ class PhotoManager:
         self.last_cache_check = datetime.now(timezone.utc)
         return False
     
+    def _make_scratch_manager(self) -> "PhotoManager":
+        """Create an isolated PhotoManager used to re-query the library."""
+        return PhotoManager(self.config, self.path_config)
+
+    def maybe_start_daily_refresh(self) -> None:
+        """Cheap check, safe on the display thread: start a background refresh if one is due."""
+        if time.time() < self._next_refresh_at:
+            return
+        with self._refresh_lock:
+            if self._refresh_running or time.time() < self._next_refresh_at:
+                return
+            self._refresh_running = True
+        self._refresh_thread = threading.Thread(
+            target=self.refresh_new_photos, name="daily-photo-refresh", daemon=True)
+        self._refresh_thread.start()
+
+    def refresh_new_photos(self) -> int:
+        """Re-query the library and append photos not already cached.
+
+        Append-only so indices held in slide history stay valid. Never raises.
+        Returns the number of photos added.
+        """
+        with self._refresh_lock:
+            self._refresh_running = True
+        added = 0
+        started = time.time()
+        try:
+            scratch = self._make_scratch_manager()
+            scratch.load_photos()
+            fresh = scratch.photos_cache or []
+            known = {p.get('uuid') for p in (self.photos_cache or [])}
+            new = [p for p in fresh if p.get('uuid') not in known]
+            if new:
+                self.photos_cache = (self.photos_cache or []) + new
+                added = len(new)
+            if fresh and scratch.photos_db is not None:
+                self.photos_db = scratch.photos_db
+            self._last_refresh_check = datetime.now()
+            self._next_refresh_at = time.time() + self._refresh_interval
+            self.logger.info(f"Daily refresh: {added} new items added "
+                             f"({len(self.photos_cache)} total, {time.time() - started:.1f}s)")
+        except Exception as e:
+            self.logger.error(f"Daily photo refresh failed: {e}")
+            self._next_refresh_at = time.time() + 3600
+        finally:
+            with self._refresh_lock:
+                self._refresh_running = False
+        return added
+
+    def get_last_refresh_check(self) -> Optional[datetime]:
+        """When the library was last re-queried by the daily refresh (None if not yet)."""
+        return self._last_refresh_check
+
+    def get_newest_photo_date(self) -> Optional[datetime]:
+        """Capture date of the most recent item in the cache (None if unknown)."""
+        cache = self.photos_cache
+        if not cache:
+            return None
+        key = (id(cache), len(cache))
+        if key == self._newest_cache_key:
+            return self._newest_cache_value
+        best, best_ts = None, None
+        for p in cache:
+            d = p.get('date_taken')
+            if not isinstance(d, datetime):
+                continue
+            try:
+                ts = d.timestamp()
+            except (OverflowError, OSError, ValueError):
+                continue
+            if best_ts is None or ts > best_ts:
+                best, best_ts = d, ts
+        self._newest_cache_key, self._newest_cache_value = key, best
+        return best
+
     def refresh_photos(self) -> List[Dict[str, Any]]:
         """Refresh photos from the album."""
         self.logger.info("Refreshing photos from album")

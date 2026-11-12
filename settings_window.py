@@ -219,7 +219,27 @@ class SettingsWindow:
             # Move to next row
             y_offset += row_height
         
+        self._add_cache_info_label(display_tab, y_offset + 10)
         self.logger.info("Display tab created with all settings")
+
+    def _add_cache_info_label(self, parent, y: int) -> None:
+        """Read-only line: newest photo date in cache and last library check."""
+        try:
+            pm = getattr(self.controller, 'photo_manager', None)
+            if pm is None:
+                return
+            newest = pm.get_newest_photo_date()
+            newest_txt = newest.strftime("%b %d, %Y").replace(" 0", " ") if newest else "unknown"
+            checked = pm.get_last_refresh_check()
+            checked_txt = checked.strftime("%b %d, %Y %I:%M %p") if checked else "at startup"
+            pygame_gui.elements.UILabel(
+                relative_rect=pygame.Rect(20, y, self.window_width - 80, 30),
+                text=f"Newest photo in cache: {newest_txt}   (library checked daily; last check: {checked_txt})",
+                manager=self.manager,
+                container=parent
+            )
+        except Exception as e:
+            self.logger.debug(f"Could not add cache info label: {e}")
     
     def _save_pending_changes(self) -> None:
         """Save any pending changes from text entry fields before closing."""

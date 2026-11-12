@@ -362,6 +362,10 @@ class SlideshowController:
     
     def _check_cache_refresh(self) -> None:
         """Check if it's time to refresh the photo cache and do so if needed."""
+        try:
+            self.photo_manager.maybe_start_daily_refresh()
+        except Exception as e:
+            self.logger.debug(f"Daily refresh trigger failed: {e}")
         current_time = time.time()
         if current_time - self.last_cache_check >= self.cache_refresh_interval:
             self.logger.debug("Checking for new photos (periodic cache refresh)")

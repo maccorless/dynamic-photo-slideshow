@@ -42,6 +42,7 @@ class SlideshowConfig:
         "download_batch_size": 100,
         "max_year_percentage": 0.3,
         "cache_refresh_check_interval": 3600,
+        "new_photo_check_interval": 86400,
         "NAV_HISTORY_SIZE": 100,
         "DEBUG_SCALING": False,
         "LOGGING_VERBOSE": False,
@@ -158,7 +159,7 @@ class SlideshowConfig:
         elif key in ["min_people_count", "PHOTO_TIMER", 
                      "CACHE_SIZE_LIMIT_GB", "max_recent_photos", "fallback_photo_limit",
                      "min_fallback_photos", "progress_log_interval", "download_batch_size",
-                     "cache_refresh_check_interval"]:
+                     "cache_refresh_check_interval", "new_photo_check_interval"]:
             return isinstance(value, int) and value > 0
         elif key == "max_year_percentage":
             return isinstance(value, (int, float)) and 0 < value <= 1
