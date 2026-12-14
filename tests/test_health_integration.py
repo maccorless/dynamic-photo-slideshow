@@ -2,6 +2,7 @@
 import errno
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -66,6 +67,7 @@ class DisplayFailureReportingTests(unittest.TestCase):
 
     def tearDown(self):
         pygame.quit()
+        shutil.rmtree(self.dir, ignore_errors=True)
 
     def reasons(self):
         return [(p["uuid"], r) for p, r, _ in self.display.last_display_failures]
@@ -183,6 +185,35 @@ class DisplayFailureReportingTests(unittest.TestCase):
             self.display.display_photo(p, "", 5)
         m.assert_called_once()
 
+    def test_heif_without_support_is_unsupported(self):
+        p = make_garbage(self.dir, "pic.heif")
+        with mock.patch.object(pygame_display_manager, "HEIC_SUPPORTED", False):
+            self.assertIs(self.display.display_photo(p, "", 5), False)
+        self.assertEqual(self.reasons(), [("pic.heif", "unsupported")])
+
+    def test_fade_out_error_does_not_abort_draw(self):
+        p = make_photo(self.dir, "ok.jpg")
+        with mock.patch.object(self.display, "fade_out", side_effect=RuntimeError("fade")):
+            self.assertIs(self.display.display_photo(p, "", 5), True)
+        self.assertEqual(self.display.last_display_failures, [])
+
+    def test_end_video_error_does_not_escape(self):
+        p = make_photo(self.dir, "ok.jpg")
+        with mock.patch.object(self.display, "_end_video", side_effect=RuntimeError("v")):
+            self.assertIs(self.display.display_photo(p, "", 5), True)
+
+    def test_reset_countdown_error_is_display_error(self):
+        p = make_photo(self.dir, "ok.jpg")
+        with mock.patch.object(self.display, "_reset_countdown_state", side_effect=RuntimeError("c")):
+            self.assertIs(self.display.display_photo(p, "", 5), False)
+        self.assertEqual(self.reasons(), [("ok.jpg", "display_error")])
+
+    def test_bad_input_is_display_error_not_exception(self):
+        for bad in (None, [make_photo(self.dir, "one.jpg")]):
+            self.assertIs(self.display.display_photo(bad, "", 5), False)
+            self.assertEqual(len(self.display.last_display_failures), 1)
+            self.assertEqual(self.display.last_display_failures[0][1], "display_error")
+
     # ---- video -------------------------------------------------------------------------
     def test_video_missing_file_records_failure_with_video_dict(self):
         video = {"uuid": "v1", "path": str(self.dir / "nope.mov"), "media_type": "video"}
@@ -204,6 +235,11 @@ class DisplayFailureReportingTests(unittest.TestCase):
         with mock.patch.object(pygame_display_manager, "Video", side_effect=MemoryError()):
             self.display.display_video(video["path"], [], 5, None, video)
         self.assertEqual(self.reasons(), [("v3", "memory")])
+
+    def test_video_on_vanished_mount_is_transient(self):
+        video = {"uuid": "v4", "path": "/Volumes/NoSuchDrive_xyz/v.mov"}
+        self.assertFalse(self.display.display_video(video["path"], [], 5, None, video))
+        self.assertEqual(self.reasons(), [("v4", "transient")])
 
     def test_video_without_metadata_still_records(self):
         self.assertFalse(self.display.play_video(str(self.dir / "nope.mov"), 5))

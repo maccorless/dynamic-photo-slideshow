@@ -234,7 +234,7 @@ class PygameDisplayManager:
             try:
                 pil_image = Image.open(photo_path)
             except Exception as e:
-                if (photo_path.lower().endswith('.heic') and not HEIC_SUPPORTED
+                if (photo_path.lower().endswith(('.heic', '.heif')) and not HEIC_SUPPORTED
                         and self._classify_failure(e, photo_path) == 'load_failed'):
                     self.logger.error(f"[{tag}] HEIC support not available for: {os.path.basename(photo_path)}")
                     self._record_failure(photo_data, 'unsupported', 'HEIC support not available')
@@ -264,7 +264,10 @@ class PygameDisplayManager:
         after a successful decode (overlays, fades) are logged but never reported as photo failures.
         """
         self.last_display_failures = []
-        self._end_video()                      # a photo replaces any video still playing
+        try:
+            self._end_video()                  # a photo replaces any video still playing
+        except Exception as e:
+            self.logger.error(f"Error ending video before photo: {e}")
         # Handle None location_string for compatibility
         if location_string is None:
             location_string = ""
@@ -273,20 +276,30 @@ class PygameDisplayManager:
             # Reset countdown state for new slide
             self._reset_countdown_state()
 
-            # Fade out current slide before rendering new one
-            transition = self.config.get('TRANSITION_EFFECT', 'fade')
-            fade_duration = self.config.get('TRANSITION_DURATION', 500) if transition != 'cut' else 0
-            self.fade_out(fade_duration)
+            # Fade out current slide before rendering new one; a glitch must not abort the draw
+            try:
+                transition = self.config.get('TRANSITION_EFFECT', 'fade')
+                fade_duration = self.config.get('TRANSITION_DURATION', 500) if transition != 'cut' else 0
+                self.fade_out(fade_duration)
+            except Exception as e:
+                self.logger.error(f"Error fading out before photo: {e}")
 
             if isinstance(photo_data, list) and len(photo_data) == 2:
                 return self._display_paired_photos(photo_data, location_string, slideshow_timer)
             return self._display_single_photo(photo_data, location_string, slideshow_timer)
         except Exception as e:
-            # Not a decode problem (those are handled per photo), so the photo is not penalised.
+            # Not a decode problem (those are handled per photo): make it visible but non-strike.
             self.logger.error(f"Error in display_photo: {e}")
-            name = photo_data.get('path', 'Unknown') if isinstance(photo_data, dict) else 'Unknown'
+            if isinstance(photo_data, dict):
+                subject = photo_data
+            elif isinstance(photo_data, list) and photo_data and isinstance(photo_data[0], dict):
+                subject = photo_data[0]
+            else:
+                subject = {}
+            self._record_failure(subject, 'display_error', f"{type(e).__name__}: {e}")
+            name = subject.get('path', 'Unknown')
             self._safe_error_message(f"Cannot load image: {os.path.basename(str(name))}")
-            return True
+            return False
 
     def _display_single_photo(self, photo_data: Dict[str, Any], location_string: Optional[str], slideshow_timer: Optional[int] = None) -> bool:
         """Display a single photo with overlays. False if the photo could not be decoded."""
