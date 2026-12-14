@@ -120,6 +120,28 @@
           "description": "Show every photo once before any photo repeats.",
           "default": true
         },
+        "RECENT_SHUFFLE_ENABLED": {
+          "type": "boolean",
+          "label": "Favor Recent Photos",
+          "description": "Show recently taken photos more often. Works with No Repeats (Smart Shuffle) only; a change takes effect at the next shuffle cycle.",
+          "default": true
+        },
+        "RECENT_SHUFFLE_DAYS": {
+          "type": "integer",
+          "label": "Recent Within (days)",
+          "description": "Photos taken within this many days count as recent. Takes effect at the next shuffle cycle.",
+          "default": 30,
+          "min": 1,
+          "max": 365
+        },
+        "RECENT_SHUFFLE_WEIGHT": {
+          "type": "integer",
+          "label": "Recent Photo Weight",
+          "description": "How many times more often recent photos appear per shuffle cycle (1 = no boost). Works with No Repeats only; takes effect at the next shuffle cycle.",
+          "default": 3,
+          "min": 1,
+          "max": 10
+        },
         "ON_THIS_DAY_MODE": {
           "type": "enum",
           "label": "On This Day",

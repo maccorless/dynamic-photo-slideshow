@@ -62,6 +62,7 @@ class PhotoManager:
         # No-repeat shuffle: a shuffled "bag" of cache indices, refilled when empty.
         self._bag: List[int] = []
         self._bag_len = 0            # cache length the bag has been built against
+        self._last_bag_idx = None
         self._bag_sig = None         # identity of the cache's first photo (detects a replaced list)
         self._recent_partners = deque(maxlen=50)
         self._recent_otd = deque(maxlen=50)
@@ -667,6 +668,7 @@ class PhotoManager:
             return None
         self.photos_cache = staged
         self._bag, self._bag_len, self._bag_sig = [], 0, None
+        self._last_bag_idx = None
         self._otd_key = None
         self.logger.info(f"Photo list replaced: {len(staged)} photos")
         return len(staged)
@@ -723,30 +725,88 @@ class PhotoManager:
             self._reinstated[u] = keys[u]
         return n
 
+    def _now(self) -> datetime:
+        """Current local time (naive). Tests patch this for determinism."""
+        return datetime.now()
+
+    def _recent_settings(self):
+        """(days, weight) when recent weighting is active, else None."""
+        try:
+            if not self.config.get('RECENT_SHUFFLE_ENABLED', True):
+                return None
+            days = max(1, int(self.config.get('RECENT_SHUFFLE_DAYS', 30)))
+            weight = max(1, min(10, int(self.config.get('RECENT_SHUFFLE_WEIGHT', 3))))
+        except (TypeError, ValueError):
+            return None
+        return (days, weight) if weight > 1 else None
+
+    @staticmethod
+    def _is_recent(photo, now: datetime, days: int = 30) -> bool:
+        """True if the photo was taken within `days` before `now` (or up to a day ahead).
+
+        Tolerates tz-aware/naive datetimes, None, non-datetimes and absurd dates."""
+        try:
+            d = photo.get('date_taken') if isinstance(photo, dict) else None
+            if not isinstance(d, datetime):
+                return False
+            if d.tzinfo is not None:
+                d = d.astimezone().replace(tzinfo=None)
+            if now.tzinfo is not None:
+                now = now.astimezone().replace(tzinfo=None)
+            return now - timedelta(days=days) <= d <= now + timedelta(days=1)
+        except (OverflowError, OSError, ValueError, TypeError, AttributeError):
+            return False
+
+    def _build_bag(self, cache: List[Dict[str, Any]], start: int = 0) -> List[int]:
+        """Shuffled indices start..len(cache)-1: each once, recent photos `weight` times."""
+        idxs = list(range(start, len(cache)))
+        rs = self._recent_settings()
+        if rs:
+            days, weight = rs
+            now = self._now()
+            idxs += [i for i in range(start, len(cache))
+                     if self._is_recent(cache[i], now, days) for _ in range(weight - 1)]
+        random.shuffle(idxs)
+        return idxs
+
     def _refresh_bag(self, cache: List[Dict[str, Any]]) -> None:
         """Keep the shuffle bag consistent with the cache (which only ever grows in place)."""
         n = len(cache)
         sig = cache[0].get('uuid') if n else None
         if sig != self._bag_sig or n < self._bag_len:
             # Different list (filters changed / reload) or it shrank: start a fresh cycle.
-            self._bag = list(range(n))
-            random.shuffle(self._bag)
+            self._bag = self._build_bag(cache)
+            self._last_bag_idx = None
         elif n > self._bag_len:
             # New photos were appended: mix them into the remaining bag at random positions.
-            for idx in range(self._bag_len, n):
+            for idx in self._build_bag(cache, self._bag_len):
                 self._bag.insert(random.randint(0, len(self._bag)), idx)
         self._bag_sig, self._bag_len = sig, n
 
     def _next_from_bag(self, cache: List[Dict[str, Any]]) -> int:
-        """Next index with no repeats until every photo has been shown once (skips blocked)."""
+        """Next index with no repeats until every photo has been shown once (skips excluded).
+
+        Never the same index twice in a row unless it is the only eligible candidate."""
         self._refresh_bag(cache)
+        last = self._last_bag_idx
+        deferred: List[int] = []
         for _ in range(2):                       # at most one refill
             while self._bag:
                 idx = self._bag.pop()
-                if idx < len(cache) and not self.is_excluded(cache[idx]):
-                    return idx
-            self._bag = list(range(len(cache)))
-            random.shuffle(self._bag)
+                if idx >= len(cache) or self.is_excluded(cache[idx]):
+                    continue
+                if idx == last:
+                    deferred.append(idx)         # same as previous pick: try later
+                    continue
+                for d in deferred:
+                    self._bag.insert(random.randint(0, len(self._bag)), d)
+                self._last_bag_idx = idx
+                return idx
+            self._bag = self._build_bag(cache)
+            if deferred:
+                deferred = deferred[:1]          # extra weighted copies are dropped
+        if deferred:                             # the only eligible photo
+            return deferred[0]
         return self._fallback_index(cache)   # everything excluded: don't loop forever
 
     def _fallback_index(self, cache) -> int:

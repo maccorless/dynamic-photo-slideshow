@@ -56,6 +56,9 @@ class SlideshowConfig:
         "NAV_HISTORY_SIZE": 100,
         # Shuffle & memories
         "SMART_SHUFFLE": True,             # show every photo once before any repeats
+        "RECENT_SHUFFLE_ENABLED": True,    # recent photos appear more often (needs SMART_SHUFFLE)
+        "RECENT_SHUFFLE_DAYS": 30,         # "recent" = taken within this many days
+        "RECENT_SHUFFLE_WEIGHT": 3,        # recent photos appear this many times per cycle
         "ON_THIS_DAY_MODE": "off",         # off | mixed (some memories) | only (memories only)
         "ON_THIS_DAY_WEIGHT": 0.25,        # in mixed mode: chance a slide is a memory
         "ON_THIS_DAY_WINDOW_DAYS": 3,      # +- days around today's date, earlier years only
@@ -170,7 +173,7 @@ class SlideshowConfig:
         "FORCE_CACHE_REFRESH", "DEBUG_SCALING", "LOGGING_VERBOSE", "PORTRAIT_PHOTO_PAIRING",
         "shuffle_photos", "show_countdown_timer", "show_date_overlay", "show_location_overlay",
         "SMART_SHUFFLE", "SCHEDULE_ENABLED", "SCHEDULE_DISPLAY_SLEEP", "REMOTE_CONTROL_ENABLED",
-        "STALL_RECOVERY_ENABLED", "PLAYED_LOG_ENABLED",
+        "STALL_RECOVERY_ENABLED", "PLAYED_LOG_ENABLED", "RECENT_SHUFFLE_ENABLED",
         "voice_commands_enabled", "AUDIO_ENABLED", "video_test_mode", "video_playback_enabled",
         "video_auto_play", "video_loop", "video_thumbnail_enabled",
     )
@@ -229,6 +232,10 @@ class SlideshowConfig:
             return self._is_int(value) and 1 <= value <= 10
         elif key == "QUARANTINE_RETRY_DAYS":
             return self._is_int(value) and 1 <= value <= 90
+        elif key == "RECENT_SHUFFLE_DAYS":
+            return self._is_int(value) and 1 <= value <= 365
+        elif key == "RECENT_SHUFFLE_WEIGHT":
+            return self._is_int(value) and 1 <= value <= 10
         elif key == "REMOTE_CONTROL_PORT":
             return self._is_int(value) and 1024 <= value <= 65535
         elif key == "REMOTE_CONTROL_BIND":
