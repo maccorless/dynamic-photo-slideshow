@@ -443,7 +443,6 @@ class PhotoManager:
             
             # Clear any existing cache and force fresh load
             old_cache_count = len(self.photos_cache) if self.photos_cache else 0
-            self.photos_cache = None
             self.photos_cache = photos
             
             if log_search:
@@ -609,16 +608,17 @@ class PhotoManager:
     
     def get_cached_photos(self) -> List[Dict[str, Any]]:
         """Get cached photos list."""
-        return self.photos_cache.copy()
+        return list(self.photos_cache or [])
     
     def get_photo_count(self) -> int:
         """Get total number of photos in cache."""
-        return len(self.photos_cache)
+        return len(self.photos_cache or [])
     
     def get_photo_by_index(self, index: int) -> Optional[Dict[str, Any]]:
         """Get photo by index (0-based)."""
-        if 0 <= index < len(self.photos_cache):
-            return self.photos_cache[index]
+        cache = self.photos_cache or []
+        if 0 <= index < len(cache):
+            return cache[index]
         return None
     
     def get_random_photo_index(self) -> int:
@@ -657,34 +657,63 @@ class PhotoManager:
         # Check if a download script wrote a signal file (triggers immediate refresh)
         signal_triggered = self.cache_manager.check_for_new_photos() is not None
 
+        # First call happens right after the startup load, which is already fresh:
+        # just start the interval clock instead of re-querying the whole library.
+        if self.last_cache_check is None:
+            self.last_cache_check = datetime.now(timezone.utc)
+            return False
+
         # Also refresh on the regular interval, regardless of signal file
         if not signal_triggered and not self.cache_manager.should_check_cache(self.last_cache_check):
             return False
 
-        # Load new photos incrementally
-        old_count = len(self.photos_cache)
+        # Re-query the library in an isolated scratch manager and MERGE the result.
+        # The loaders shuffle and replace photos_cache, which would invalidate every
+        # index held in slide history ("back" would show different photos), so the live
+        # cache is only ever appended to / updated in place (see _merge_fresh).
+        old_count = len(self.photos_cache or [])
         self.logger.debug(f"Checking for new photos (had {old_count} photos)")
 
-        # Get fresh photos from the library (suppress logging for incremental check)
-        use_filters = self._has_active_filters()
-        if self.album_name and use_filters:
-            new_photos = self._load_combined(log_search=False)
-        elif self.album_name:
-            album = self._find_album(self.album_name)
-            new_photos = self._load_from_album(album, log_search=False) if album else self._load_photos_with_filters(log_search=False)
-        else:
-            new_photos = self._load_photos_with_filters(log_search=False)
-
-        if len(new_photos) != old_count:
-            change = len(new_photos) - old_count
-            self.photos_cache = new_photos
-            self.logger.info(f"Cache updated: {change:+d} items (now {len(self.photos_cache)} total)")
-            self.last_cache_check = datetime.now(timezone.utc)
-            return True
+        try:
+            scratch = self._make_scratch_manager()
+            scratch.load_photos()
+            added = self._merge_fresh(scratch.photos_cache or [])
+            if added and scratch.photos_db is not None:
+                self.photos_db = scratch.photos_db
+        except Exception as e:
+            self.logger.error(f"Check for new photos failed: {e}")
+            added = 0
 
         self.last_cache_check = datetime.now(timezone.utc)
+        if added:
+            self.logger.info(f"Cache updated: +{added} items (now {len(self.photos_cache)} total)")
+            return True
         return False
-    
+
+    def _merge_fresh(self, fresh: List[Dict[str, Any]]) -> int:
+        """Merge freshly queried photos into the live cache without moving anything.
+
+        - Entries that were unavailable (iCloud-only) are replaced in place when the
+          fresh copy is available, so slide-history indices stay valid.
+        - Photos not already cached (by UUID) are appended.
+        Copy-on-write: a new list is built and swapped in with one assignment, so the
+        display thread never sees a half-updated list. Returns the number appended.
+        """
+        current = self.photos_cache or []
+        by_uuid = {p.get('uuid'): p for p in fresh}
+        merged = list(current)
+        for i, p in enumerate(merged):
+            f = by_uuid.get(p.get('uuid'))
+            if f is not None and self._is_unavailable(p) and not self._is_unavailable(f):
+                merged[i] = f
+        known = {p.get('uuid') for p in merged}
+        new = [p for p in fresh if p.get('uuid') not in known]
+        merged.extend(new)
+        if new or merged != current:
+            self._newest_cache_key = None  # contents changed; recompute newest date
+            self.photos_cache = merged
+        return len(new)
+
     def _make_scratch_manager(self) -> "PhotoManager":
         """Create an isolated PhotoManager used to re-query the library."""
         return PhotoManager(self.config, self.path_config)
@@ -775,18 +804,7 @@ class PhotoManager:
                 scratch = self._make_scratch_manager()
                 scratch.load_photos()
             fresh = scratch.photos_cache or []
-            by_uuid = {p.get('uuid'): p for p in fresh}
-            # Replace entries that were unavailable, in place, so slide-history indices stay valid
-            for i, p in enumerate(self.photos_cache or []):
-                f = by_uuid.get(p.get('uuid'))
-                if f is not None and self._is_unavailable(p) and not self._is_unavailable(f):
-                    self.photos_cache[i] = f
-                    self._newest_cache_key = None  # availability changed; recompute newest date
-            known = {p.get('uuid') for p in (self.photos_cache or [])}
-            new = [p for p in fresh if p.get('uuid') not in known]
-            if new:
-                self.photos_cache = (self.photos_cache or []) + new
-                added = len(new)
+            added = self._merge_fresh(fresh)
             if fresh and scratch.photos_db is not None:
                 self.photos_db = scratch.photos_db
             self._last_refresh_check = datetime.now()

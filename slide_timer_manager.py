@@ -35,7 +35,13 @@ class SlideTimerManager:
         # Timing information
         self.start_time: Optional[float] = None
         self.duration: Optional[float] = None
-        
+
+        # Generation counter: every (re)start or cancel bumps it, so a timer callback
+        # that fires after it was superseded can tell it is stale and do nothing.
+        self._generation = 0
+        # Remaining seconds captured by pause_timing(); lets repeated pauses stay idempotent.
+        self._remaining_at_pause: Optional[float] = None
+
         # Generate unique ID for this timer manager instance
         import random
         self.manager_id = f"MGR-{random.randint(1000, 9999)}"
@@ -57,10 +63,12 @@ class SlideTimerManager:
         self.start_time = time.time()
         self.duration = duration
         self.is_active = True
-        
+        self._remaining_at_pause = None
+        generation = self._generation
+
         # Start advancement timer
         def advance_callback():
-            if self.is_active:  # Only advance if this timer is still active
+            if self.is_active and generation == self._generation:  # Only advance if still current
                 self.logger.debug(f"Timer expired after {duration}s - advancing")
                 self.controller._schedule_advancement_on_main_thread()
             else:
@@ -81,6 +89,8 @@ class SlideTimerManager:
         """
         self.logger.debug("Canceling timers")
         self.is_active = False
+        self._generation += 1
+        self._remaining_at_pause = None
         
         # Cancel advancement timer
         if self.advancement_timer:
@@ -129,66 +139,83 @@ class SlideTimerManager:
         remaining = max(0.0, self.duration - elapsed)
         return remaining
     
-    def pause_timing(self) -> float:
-        """Pause timing and return remaining time.
-        
+    def pause_timing(self) -> Optional[float]:
+        """Pause timing and return the remaining time.
+
         Returns:
-            Remaining seconds when paused
+            Remaining seconds when paused. If this manager was never started (created
+            while the slideshow was already paused), returns None so the caller starts
+            the slide's full timer on resume instead of treating it as expired. Pausing
+            an already-paused manager returns the remaining time captured the first time.
         """
+        if not self.is_active:
+            # Already paused (or never started): don't report 0 and make resume think
+            # the slide expired.
+            return self._remaining_at_pause
+
         remaining = self.get_remaining_time()
         self.logger.debug(f"Pausing timer with {remaining:.1f}s remaining")
-        
+
         # Set inactive - this is important for pause state
         self.is_active = False
-        
+        self._generation += 1
+        self._remaining_at_pause = remaining
+
         # Cancel timers but keep timing info for resume
         if self.advancement_timer:
             if self.advancement_timer.is_alive():
                 self.advancement_timer.cancel()
             self.advancement_timer = None
-        
+
         # Stop countdown but don't clear timing info
         if self.countdown_thread and self.countdown_thread.is_alive():
             # Wait for thread to notice is_active=False and stop
             self.countdown_thread.join(timeout=1.5)
             self.countdown_thread = None
-        
+
         return remaining
-    
+
     def resume_timing(self, remaining_seconds: float, slide_type: str) -> None:
         """Resume timing with specified remaining time.
-        
+
         Args:
             remaining_seconds: Time remaining for the slide
             slide_type: Type of slide for countdown display
         """
         self.logger.debug(f"Resuming timer with {remaining_seconds:.1f}s remaining")
-        
+        self._remaining_at_pause = None
+
         if remaining_seconds <= 0:
+            # The slide's time ran out while paused. Advance regardless of slide type
+            # (advance_immediately() ignores non-video slides when inactive, which
+            # used to leave a photo on screen forever).
             self.logger.debug("No time remaining - advancing immediately")
-            self.advance_immediately()
+            self.cancel_all_timers()
+            self.controller._schedule_advancement_on_main_thread()
             return
-        
+
         # Set active - resume the timer
         self.is_active = True
-        
+        self._generation += 1
+        generation = self._generation
+
         # Update timing info
         self.start_time = time.time()
         self.duration = remaining_seconds
-        
+
         # Start new advancement timer with remaining time
         def advance_callback():
-            if self.is_active:
+            if self.is_active and generation == self._generation:
                 self.logger.debug(f"Resumed timer expired")
                 self.controller._schedule_advancement_on_main_thread()
-        
+
         self.advancement_timer = threading.Timer(remaining_seconds, advance_callback)
         self.advancement_timer.start()
-        
+
         # Resume countdown display for photos
         if slide_type != 'video' and self.controller.config.get('show_countdown_timer', False):
             self._start_countdown_display(remaining_seconds)
-    
+
     def _start_countdown_display(self, duration_seconds: float) -> None:
         """Start countdown display thread.
         
