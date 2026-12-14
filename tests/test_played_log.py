@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from played_log import PlayedLog
+from played_log import PlayedLog, _is_lock_error
 
 DAY = 86400.0
 NOW = 1_800_000_000.0
@@ -284,10 +284,6 @@ class TestPlayedLog(PlayedLogBase):
         self.assertIsInstance(log.record_play("u", "a", "photo", "shown"), int)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestPlayedLogResilience(PlayedLogBase):
     def test_close_twice_is_safe(self):
         log = self.make()
@@ -295,49 +291,67 @@ class TestPlayedLogResilience(PlayedLogBase):
         log.close()
         log.close()
 
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores file modes")
     def test_readonly_db_drops_without_raising(self):
         log = self.make()
         log.record_play("u", "a", "photo", "shown")
         self.assertTrue(log.flush(2))
+        log.close()
         files = [p for p in self.dir.iterdir() if p.name.startswith("played.db")]
         for p in files:
             os.chmod(p, 0o444)
         os.chmod(self.dir, 0o555)
         try:
+            log2 = self.make()
             t0 = time.monotonic()
             for _ in range(20):
-                log.record_play("u", "a", "photo", "shown")
+                log2.record_play("u", "a", "photo", "shown")
             self.assertLess(time.monotonic() - t0, 0.5)
-            log.flush(1)
-            self.assertIsInstance(log.summary(), dict)
+            log2.flush(1)
+            self.assertFalse(log2.ok)
+            self.assertEqual(log2.dropped, 20)
+            self.assertIsInstance(log2.summary(), dict)
         finally:
             os.chmod(self.dir, 0o755)
             for p in files:
                 os.chmod(p, 0o644)
 
+    def test_readonly_write_errors_disable_after_five_batches(self):
+        log = self.make()
+        err = sqlite3.OperationalError("attempt to write a readonly database")
+        with mock.patch.object(log, "_write_batch", side_effect=err):
+            for _ in range(6):
+                log.record_play("u", "a", "photo", "shown")
+                log.flush(2)
+        self.assertFalse(log.ok)
+        self.assertGreaterEqual(log.dropped, 5)
+
     def test_locked_db_does_not_block_and_recovers(self):
         t_start = time.monotonic()
-        log = self.make()
-        log.record_play("u", "before", "photo", "shown")
-        self.assertTrue(log.flush(2))
-        locker = sqlite3.connect(str(self.path), timeout=0.1, isolation_level=None)
-        locker.execute("BEGIN EXCLUSIVE")
-        try:
-            t0 = time.monotonic()
-            log.record_play("u", "during", "photo", "shown")
-            self.assertLess(time.monotonic() - t0, 0.2)
-            time.sleep(0.5)             # let the writer hit the lock a few times
-            self.assertTrue(log.ok, "a lock must not permanently disable the log")
-        finally:
-            locker.execute("ROLLBACK")
-            locker.close()
-        log.record_play("u", "after", "photo", "shown")
-        self.assertTrue(log.flush(3))
-        self.assertGreaterEqual(log.summary()["shown_total"], 2)
-        rows = sqlite3.connect(str(self.path)).execute(
-            "SELECT filename FROM plays").fetchall()
+        with mock.patch("played_log.BUSY_TIMEOUT_MS", 50):
+            log = self.make()
+            log.record_play("u", "before", "photo", "shown")
+            self.assertTrue(log.flush(2))
+            locker = sqlite3.connect(str(self.path), timeout=0.1, isolation_level=None)
+            locker.execute("BEGIN EXCLUSIVE")
+            try:
+                t0 = time.monotonic()
+                log.record_play("u", "during", "photo", "shown")
+                self.assertLess(time.monotonic() - t0, 0.2)
+                self.assertTrue(log.flush(2))       # writer gave up on the batch quickly
+                self.assertEqual(log.dropped, 1)
+                self.assertTrue(log.ok, "a lock must not permanently disable the log")
+            finally:
+                locker.execute("ROLLBACK")
+                locker.close()
+            log.record_play("u", "after", "photo", "shown")
+            self.assertTrue(log.flush(3))
+        conn = sqlite3.connect(str(self.path))
+        rows = conn.execute("SELECT filename FROM plays").fetchall()
+        conn.close()
         self.assertIn(("after",), rows)
-        self.assertLess(time.monotonic() - t_start, 3.5)
+        self.assertNotIn(("during",), rows)
+        self.assertLess(time.monotonic() - t_start, 2.5)
 
     def test_valid_header_corrupt_body_moved_aside(self):
         log = self.make()
@@ -385,3 +399,37 @@ class TestPlayedLogResilience(PlayedLogBase):
         log.record_play("u", "ok", "photo", "shown")
         self.assertTrue(log.flush(2))
         self.assertEqual(log.summary()["shown_total"], 1)
+
+    def test_lock_detected_by_error_code_not_text(self):
+        e = sqlite3.OperationalError("something unrelated")
+        e.sqlite_errorcode = 5
+        self.assertTrue(_is_lock_error(e))
+        e6 = sqlite3.OperationalError("x")
+        e6.sqlite_errorcode = 262            # SQLITE_LOCKED_SHAREDCACHE
+        self.assertTrue(_is_lock_error(e6))
+        e1 = sqlite3.OperationalError("database is locked")
+        e1.sqlite_errorcode = 10             # code wins over text
+        self.assertFalse(_is_lock_error(e1))
+        self.assertFalse(_is_lock_error(ValueError("locked")))
+
+    def test_lock_errors_neither_count_nor_reset_real_streak(self):
+        log = self.make()
+        real = sqlite3.OperationalError("disk I/O error")
+        locked = sqlite3.OperationalError("database is locked")
+        seq = [real] * 4 + [locked] * 3 + [real]
+        it = iter(seq)
+
+        def boom(batch):
+            raise next(it)
+
+        with mock.patch.object(log, "_write_batch", boom):
+            for i, _ in enumerate(seq):
+                log.record_play("u", "a", "photo", "shown")
+                log.flush(2)
+                if i < len(seq) - 1:
+                    self.assertTrue(log.ok, f"disabled too early at {i}")
+        self.assertFalse(log.ok)
+
+
+if __name__ == "__main__":
+    unittest.main()

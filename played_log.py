@@ -21,6 +21,7 @@ BATCH_MAX = 50
 MAX_CONSECUTIVE_FAILURES = 5
 WARN_INTERVAL_S = 60.0
 CLOSE_JOIN_S = 1.0
+BUSY_TIMEOUT_MS = 2000
 
 STATE_COLUMNS = ("uuid", "filename", "first_seen", "last_shown", "show_count", "fail_streak",
                  "total_fails", "episodes", "status", "quarantined_at", "last_error",
@@ -41,8 +42,14 @@ CREATE TABLE IF NOT EXISTS photo_state(
 
 
 def _is_lock_error(e: Exception) -> bool:
+    """SQLITE_BUSY (5) / SQLITE_LOCKED (6), by error code when available, else by message."""
+    if not isinstance(e, sqlite3.OperationalError):
+        return False
+    code = getattr(e, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 0xFF) in (5, 6)
     msg = str(e).lower()
-    return isinstance(e, sqlite3.OperationalError) and ("locked" in msg or "busy" in msg)
+    return "locked" in msg or "busy" in msg
 
 
 class PlayedLog:
@@ -213,9 +220,9 @@ class PlayedLog:
                 pass
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.path), timeout=2.0, check_same_thread=False)
+        conn = sqlite3.connect(str(self.path), timeout=BUSY_TIMEOUT_MS / 1000.0, check_same_thread=False)
         try:
-            conn.execute("PRAGMA busy_timeout=2000")
+            conn.execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT_MS)}")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             row = conn.execute("PRAGMA quick_check").fetchone()

@@ -54,13 +54,16 @@ class TestWatchdogDecision(unittest.TestCase):
         t = time.time() - age
         os.utime(self.health, (t, t))
 
-    def run_watchdog(self):
+    def run_watchdog(self, pattern="__marker__", extra_env=None, unset_pattern=False):
         env = dict(os.environ,
                    PHOTO_SLIDESHOW_CACHE_DIR=str(self.dir),
                    WATCHDOG_LOG=str(self.log),
                    WATCHDOG_DRY_RUN="1",
-                   WATCHDOG_PGREP_PATTERN=self.marker,
+                   WATCHDOG_PGREP_PATTERN=self.marker if pattern == "__marker__" else pattern,
                    WATCHDOG_MAX_AGE="180")
+        if unset_pattern:
+            env.pop("WATCHDOG_PGREP_PATTERN")
+        env.update(extra_env or {})
         r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True,
                            text=True, timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -88,6 +91,31 @@ class TestWatchdogDecision(unittest.TestCase):
         self.spawn_fake()
         self.assertFalse(self.health.exists())
         self.assertEqual(self.run_watchdog(), "RESTART")
+
+    def test_pattern_with_space_matches(self):
+        self.marker = f"fake slideshow marker {uuid.uuid4().hex}"
+        self.spawn_fake()
+        self.write_health(0)
+        self.assertEqual(self.run_watchdog(), "OK")
+
+    def _default_pattern_seen(self, **kw):
+        """Run with a stub pgrep first on PATH, so no real process is ever looked up."""
+        stub_dir = self.dir / "bin"
+        stub_dir.mkdir()
+        args_file = self.dir / "pgrep_args"
+        stub = stub_dir / "pgrep"
+        stub.write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" > "{args_file}"\n')
+        stub.chmod(0o755)
+        self.write_health(0)
+        out = self.run_watchdog(extra_env={"PATH": f"{stub_dir}:{os.environ['PATH']}"}, **kw)
+        self.assertEqual(out, "RESTART")      # stub finds nothing
+        return args_file.read_text().split()
+
+    def test_default_pattern_when_unset(self):
+        self.assertEqual(self._default_pattern_seen(unset_pattern=True), ["-f", "main_pygame.py"])
+
+    def test_default_pattern_when_empty(self):
+        self.assertEqual(self._default_pattern_seen(pattern=""), ["-f", "main_pygame.py"])
 
 
 if __name__ == "__main__":
