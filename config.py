@@ -9,6 +9,19 @@ from pathlib import Path
 from typing import Dict, Any, Optional
 
 from path_config import PathConfig
+from schedule import is_valid_hhmm
+
+
+def is_valid_bind(value: Any) -> bool:
+    """An IP address, or 'localhost'."""
+    import ipaddress
+    if value == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except (ValueError, TypeError):
+        return False
 
 
 class SlideshowConfig:
@@ -41,6 +54,21 @@ class SlideshowConfig:
         "new_photo_check_interval": 86400,
         "include_unanalyzed_recent_days": 60,  # people filter also admits recent photos Photos hasn't face-scanned yet (0 = off)
         "NAV_HISTORY_SIZE": 100,
+        # Shuffle & memories
+        "SMART_SHUFFLE": True,             # show every photo once before any repeats
+        "ON_THIS_DAY_MODE": "off",         # off | mixed (some memories) | only (memories only)
+        "ON_THIS_DAY_WEIGHT": 0.25,        # in mixed mode: chance a slide is a memory
+        "ON_THIS_DAY_WINDOW_DAYS": 3,      # +- days around today's date, earlier years only
+        # Night schedule: blank (and optionally sleep the display) between these times
+        "SCHEDULE_ENABLED": False,
+        "SCHEDULE_SLEEP_START": "23:00",
+        "SCHEDULE_SLEEP_END": "07:00",
+        "SCHEDULE_DISPLAY_SLEEP": False,   # also run `pmset displaysleepnow` while asleep
+        # Phone remote control (off by default; see remote_server.py for the security notes)
+        "REMOTE_CONTROL_ENABLED": False,
+        "REMOTE_CONTROL_PORT": 8765,
+        "REMOTE_CONTROL_BIND": "0.0.0.0",
+        "STALL_RECOVERY_ENABLED": True,    # force a new slide if the show silently stops advancing
         "DEBUG_SCALING": False,
         "LOGGING_VERBOSE": False,
         "log_level": "INFO",  # DEBUG / INFO / WARNING / ERROR
@@ -88,6 +116,7 @@ class SlideshowConfig:
         "TRANSITION_EFFECT": ["fade", "crossfade", "cut"],
         "FILTER_AND_OR": ["AND", "OR"],
         "log_level": ["DEBUG", "INFO", "WARNING", "ERROR"],
+        "ON_THIS_DAY_MODE": ["off", "mixed", "only"],
     }
     
     def __init__(self, path_config: Optional[PathConfig] = None):
@@ -135,6 +164,8 @@ class SlideshowConfig:
     BOOL_KEYS = (
         "FORCE_CACHE_REFRESH", "DEBUG_SCALING", "LOGGING_VERBOSE", "PORTRAIT_PHOTO_PAIRING",
         "shuffle_photos", "show_countdown_timer", "show_date_overlay", "show_location_overlay",
+        "SMART_SHUFFLE", "SCHEDULE_ENABLED", "SCHEDULE_DISPLAY_SLEEP", "REMOTE_CONTROL_ENABLED",
+        "STALL_RECOVERY_ENABLED",
         "voice_commands_enabled", "AUDIO_ENABLED", "video_test_mode", "video_playback_enabled",
         "video_auto_play", "video_loop", "video_thumbnail_enabled",
     )
@@ -181,6 +212,16 @@ class SlideshowConfig:
             return self._is_int(value) and value >= 0
         elif key in self.POSITIVE_INT_KEYS:
             return self._is_int(value) and value > 0
+        elif key in ("SCHEDULE_SLEEP_START", "SCHEDULE_SLEEP_END"):
+            return is_valid_hhmm(value)
+        elif key == "ON_THIS_DAY_WEIGHT":
+            return self._is_number(value) and 0 <= value <= 1
+        elif key == "ON_THIS_DAY_WINDOW_DAYS":
+            return self._is_int(value) and 0 <= value <= 30
+        elif key == "REMOTE_CONTROL_PORT":
+            return self._is_int(value) and 1024 <= value <= 65535
+        elif key == "REMOTE_CONTROL_BIND":
+            return is_valid_bind(value)
         elif key == "NAV_HISTORY_SIZE":
             return self._is_int(value) and 1 <= value <= 10000
         elif key == "VIDEO_MAX_TIMER":

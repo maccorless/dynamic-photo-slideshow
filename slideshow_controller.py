@@ -11,12 +11,14 @@ import sys
 import time
 import random
 import threading
-from queue import Queue
+from queue import Queue, Empty
 from typing import Dict, Any, Optional, Tuple, List
 from datetime import datetime
 from enum import Enum
 from slideshow_exceptions import DisplayError, NavigationError, SlideshowError
 from slide_timer_manager import SlideTimerManager
+from health import HealthMonitor
+from schedule import SleepWindow
 
 class TriggerType(Enum):
     """Types of triggers that can cause slideshow advancement."""
@@ -26,6 +28,7 @@ class TriggerType(Enum):
     VOICE_NEXT = "voice_next"
     VOICE_PREVIOUS = "voice_previous"
     MOUSE = "mouse"
+    REMOTE = "remote"
     STARTUP = "startup"
 
 class Direction(Enum):
@@ -116,7 +119,9 @@ class SlideshowController:
         self.stats_total_slides = 0
         self.stats_photos_displayed = 0
         self.stats_videos_displayed = 0
-    
+
+        self._init_services(path_config)
+
     # ========================================
     # SINGLE ENTRY POINT - All advancement goes through here
     # ========================================
@@ -144,13 +149,22 @@ class SlideshowController:
         """Body of advance_slideshow; caller guarantees input is blocked/unblocked."""
         self.logger.debug(f"Advancing slideshow: {trigger.value} -> {direction.value}")
 
+        # While the frame is asleep, any user input wakes it (instead of navigating blind)
+        # and timer ticks are ignored.
+        if getattr(self, 'is_asleep', False):
+            if trigger in (TriggerType.TIMER, TriggerType.STARTUP):
+                return False
+            self.wake(manual=True)
+            return True
+
         # NOTE: Timer cleanup is handled by _display_slide_with_timer() -> _cleanup_previous_slide_timers()
         # DO NOT call _stop_current_timer() here as it causes duplicate cleanup and orphaned threads
 
         # Don't advance if paused (except for navigation keys/voice)
         if (self.is_paused and
             trigger not in [TriggerType.KEY_NEXT, TriggerType.KEY_PREVIOUS,
-                           TriggerType.VOICE_NEXT, TriggerType.VOICE_PREVIOUS]):
+                           TriggerType.VOICE_NEXT, TriggerType.VOICE_PREVIOUS,
+                           TriggerType.REMOTE]):
             self.logger.debug(f"Slideshow paused, ignoring {trigger.value}")
             return False
 
@@ -367,7 +381,11 @@ class SlideshowController:
         
         self.is_running = False
         self.is_playing = False
-        
+
+        if getattr(self, 'remote_server', None):
+            self.remote_server.stop()
+            self.remote_server = None
+
         # Stop voice commands FIRST to prevent new callbacks
         if hasattr(self, 'voice_service') and self.voice_service:
             self.voice_service.stop_listening_service()
@@ -426,6 +444,8 @@ class SlideshowController:
             for photo_index in slide.get('photo_indices', []):
                 photo = self.photo_manager.get_photo_by_index(photo_index)
                 if not photo:
+                    return False
+                if self.photo_manager.is_blocked(photo):
                     return False
             return True
         except Exception as e:
@@ -510,6 +530,7 @@ class SlideshowController:
             
             # Track statistics
             self.stats_total_slides += 1
+            self.health.note_advance()
 
             # Prefetch iCloud content for upcoming slides in background
             self._prefetch_upcoming_content()
@@ -1214,6 +1235,10 @@ class SlideshowController:
         try:
             key = event.keysym.lower()
             current_time = time.time()
+
+            if getattr(self, 'is_asleep', False):
+                self.wake(manual=True)       # any key wakes a sleeping frame
+                return
             
             self.logger.debug(f"Key pressed: {key}")
             
@@ -1227,6 +1252,10 @@ class SlideshowController:
                 self.next_photo()  # Use same method as voice commands
             elif key == 'shift_l' or key == 'shift_r':
                 self._toggle_filename_display()
+            elif key == 'x':
+                self.block_current_slide()       # never show this photo again
+            elif key == 'u':
+                self.undo_last_block()
             
         except Exception as e:
             self.logger.error(f"Error handling key event: {e}")
@@ -1324,6 +1353,236 @@ class SlideshowController:
     
     
     # ========================================
+    # SERVICES: commands, block list, sleep schedule, health, remote control
+    # ========================================
+
+    COMMANDS = ("next", "back", "toggle_pause", "pause", "resume", "block", "unblock", "sleep", "wake")
+
+    def _init_services(self, path_config=None) -> None:
+        """State for the command queue, block list undo, sleep window and health monitor."""
+        self.command_queue = Queue()
+        self.is_asleep = False
+        self._manual_sleep = False
+        self._paused_for_sleep = False
+        self._sleep_override = False       # user woke the frame inside the scheduled window
+        self._block_history: List[List[str]] = []
+        self._last_maintenance = 0.0
+        self.started_at = time.time()
+        self.remote_server = None
+        self.path_config = path_config if path_config is not None else getattr(self, 'path_config', None)
+        health_path = None
+        if self.path_config is not None:
+            health_path = self.path_config.get_custom_path('.photo_slideshow_health.json', 'cache')
+        self.health = HealthMonitor(health_path)
+
+    # ---- commands (remote control / future inputs) -------------------------------------
+    def submit_command(self, cmd: str) -> bool:
+        """Queue a command from any thread; it runs on the main thread."""
+        if cmd not in self.COMMANDS:
+            return False
+        self.command_queue.put(cmd)
+        return True
+
+    def process_pending_commands(self) -> int:
+        """Run queued commands. Call from the main thread (the pygame loop)."""
+        done = 0
+        while True:
+            try:
+                cmd = self.command_queue.get_nowait()
+            except Empty:
+                break
+            done += 1
+            try:
+                self._execute_command(cmd)
+            except Exception as e:
+                self.health.note_error()
+                self.logger.error(f"[COMMAND] '{cmd}' failed: {e}", exc_info=True)
+        return done
+
+    def _execute_command(self, cmd: str) -> None:
+        self.logger.debug(f"[COMMAND] {cmd}")
+        if cmd == 'next':
+            self.advance_slideshow(TriggerType.REMOTE, Direction.NEXT)
+        elif cmd == 'back':
+            self.advance_slideshow(TriggerType.REMOTE, Direction.PREVIOUS)
+        elif cmd == 'toggle_pause':
+            self.toggle_pause()
+        elif cmd == 'pause':
+            if self.is_playing and not self.is_asleep:
+                self._toggle_play_pause()
+        elif cmd == 'resume':
+            if self.is_asleep:
+                self.wake(manual=True)
+            elif not self.is_playing:
+                self._toggle_play_pause()
+        elif cmd == 'block':
+            self.block_current_slide()
+        elif cmd == 'unblock':
+            self.undo_last_block()
+        elif cmd == 'sleep':
+            self.enter_sleep(manual=True)
+        elif cmd == 'wake':
+            self.wake(manual=True)
+
+    # ---- "never show again" --------------------------------------------------------------
+    def block_current_slide(self) -> int:
+        """Add every photo on the current slide to the block list, then move on."""
+        slide = self.current_slide or {}
+        entries = [(p.get('uuid'), p.get('filename', '')) for p in (slide.get('photos') or [])
+                   if isinstance(p, dict)]
+        added = self.photo_manager.blocklist.add_many(entries)
+        if added:
+            self._block_history.append(added)
+            self.logger.info(f"[BLOCK] {len(added)} photo(s) will not be shown again")
+            self.advance_slideshow(TriggerType.REMOTE, Direction.NEXT)
+        return len(added)
+
+    def undo_last_block(self) -> int:
+        """Restore the photos blocked by the most recent block action."""
+        if not self._block_history:
+            return 0
+        restored = 0
+        for uuid in self._block_history.pop():
+            if self.photo_manager.blocklist.remove(uuid):
+                restored += 1
+        return restored
+
+    # ---- sleep schedule ------------------------------------------------------------------
+    def enter_sleep(self, manual: bool = False) -> None:
+        """Pause the show and blank the screen (optionally put the display to sleep)."""
+        if self.is_asleep:
+            return
+        self.is_asleep = True
+        self._manual_sleep = manual
+        self._paused_for_sleep = bool(self.is_playing)
+        if self._paused_for_sleep:
+            self._toggle_play_pause()
+        self.display_manager.blank_screen()
+        if self.config.get('SCHEDULE_DISPLAY_SLEEP', False):
+            self._run_quietly(['pmset', 'displaysleepnow'])
+        self.logger.info(f"[SLEEP] Frame asleep ({'manual' if manual else 'scheduled'})")
+
+    def wake(self, manual: bool = False) -> None:
+        """Wake the frame. A manual wake inside the scheduled window lasts until the window ends."""
+        if not self.is_asleep:
+            return
+        if manual and self._schedule_says_asleep():
+            self._sleep_override = True
+        self.exit_sleep()
+
+    def exit_sleep(self) -> None:
+        if not self.is_asleep:
+            return
+        self.is_asleep = False
+        self._manual_sleep = False
+        if self.config.get('SCHEDULE_DISPLAY_SLEEP', False):
+            self._run_quietly(['caffeinate', '-u', '-t', '2'])   # wakes a sleeping display
+        if self._paused_for_sleep:
+            self._paused_for_sleep = False
+            self._toggle_play_pause()
+            self.advance_slideshow(TriggerType.REMOTE, Direction.NEXT)   # start on a fresh slide
+        self.health.reset_advance_clock()
+        self.logger.info("[SLEEP] Frame awake")
+
+    def _schedule_says_asleep(self, now=None) -> bool:
+        return SleepWindow.from_config(self.config).is_asleep(now)
+
+    @staticmethod
+    def _run_quietly(cmd) -> None:
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    # ---- periodic work (about once a second from the main loop) ---------------------------
+    def periodic_maintenance(self, now=None, force: bool = False) -> None:
+        """Sleep schedule, stall recovery and heartbeat. Cheap; safe to call every loop."""
+        mono = time.monotonic()
+        if not force and mono - self._last_maintenance < 1.0:
+            return
+        self._last_maintenance = mono
+
+        want_sleep = self._schedule_says_asleep(now)
+        if not want_sleep:
+            self._sleep_override = False
+        if want_sleep and not self.is_asleep and not self._sleep_override:
+            self.enter_sleep(manual=False)
+        elif not want_sleep and self.is_asleep and not self._manual_sleep:
+            self.exit_sleep()
+
+        if (self.config.get('STALL_RECOVERY_ENABLED', True) and self.is_running and self.is_playing
+                and not self.is_paused and not self.is_asleep):
+            expected = 10.0
+            if self.current_slide:
+                expected = float(self.current_slide.get('slide_timer', 10) or 10)
+            if self.health.stalled(expected):
+                self.logger.error(f"[HEALTH] No new slide for {self.health.seconds_since_advance():.0f}s "
+                                  f"(expected every {expected:.0f}s); forcing advance")
+                self.health.stall_recoveries += 1
+                self.health.note_error()
+                self.health.reset_advance_clock()
+                self.advance_slideshow(TriggerType.TIMER, Direction.NEXT)
+
+        self.health.beat(**self._health_state())
+
+    def _health_state(self) -> Dict[str, Any]:
+        return {
+            "paused": bool(self.is_paused),
+            "asleep": bool(self.is_asleep),
+            "photo_count": self.photo_manager.get_photo_count(),
+        }
+
+    # ---- status for the remote page / health file -------------------------------------------
+    def get_status(self) -> Dict[str, Any]:
+        slide = self.current_slide or {}
+        photos = [p for p in (slide.get('photos') or []) if isinstance(p, dict)]
+        first = photos[0] if photos else {}
+        taken = first.get('date_taken')
+        refresh = getattr(self.photo_manager, 'get_last_refresh_check', lambda: None)()
+        newest = getattr(self.photo_manager, 'get_newest_photo_date', lambda: None)()
+        status = self.health.snapshot(
+            paused=bool(self.is_paused),
+            asleep=bool(self.is_asleep),
+            running=bool(self.is_running),
+            photo_count=self.photo_manager.get_photo_count(),
+            blocked_count=len(self.photo_manager.blocklist),
+            current={
+                "filename": ", ".join(p.get('filename', '') for p in photos),
+                "date": taken.isoformat() if hasattr(taken, 'isoformat') else first.get('date'),
+                "type": slide.get('type'),
+                "location": slide.get('location_string'),
+            },
+            last_refresh=refresh.isoformat() if refresh else None,
+            newest_photo_date=newest.isoformat() if newest else None,
+        )
+        status.pop("pid", None)
+        return status
+
+    # ---- remote control -----------------------------------------------------------------------
+    def start_remote_control(self):
+        """Start the optional phone remote (REMOTE_CONTROL_ENABLED). Returns the server or None."""
+        if not self.config.get('REMOTE_CONTROL_ENABLED', False) or self.path_config is None:
+            return None
+        from remote_server import RemoteServer, load_or_create_token, lan_ip
+        token = load_or_create_token(self.path_config.get_custom_path('.photo_slideshow_remote_token', 'cache'))
+        host = str(self.config.get('REMOTE_CONTROL_BIND', '0.0.0.0'))
+        server = RemoteServer(self.submit_command, self.get_status, token, host,
+                              int(self.config.get('REMOTE_CONTROL_PORT', 8765)))
+        if not server.start():
+            return None
+        self.remote_server = server
+        shown_host = lan_ip() if host in ('0.0.0.0', '') else host
+        url_file = self.path_config.get_custom_path('.photo_slideshow_remote_url.txt', 'cache')
+        try:
+            fd = os.open(str(url_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                f.write(f"http://{shown_host}:{server.bound_port}/?t={token}\n")
+            self.logger.info(f"Remote control URL (with secret token) saved to {url_file}")
+        except OSError as e:
+            self.logger.warning(f"Could not write remote control URL file: {e}")
+        return server
+
+    # ========================================
     # PUBLIC API - All route to single entry point
     # ========================================
     
@@ -1381,6 +1640,9 @@ class SlideshowController:
 
     def toggle_pause(self) -> None:
         """Public method for voice commands to toggle pause/resume."""
+        if getattr(self, 'is_asleep', False):
+            self.wake(manual=True)
+            return
         # Use same logic as spacebar
         self._toggle_play_pause()
     

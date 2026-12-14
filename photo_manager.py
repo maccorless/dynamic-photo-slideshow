@@ -7,6 +7,7 @@ import logging
 import os
 import tempfile
 import random
+from collections import deque
 import threading
 import time
 from typing import List, Dict, Any, Optional
@@ -18,6 +19,7 @@ try:
 except ImportError:
     osxphotos = None
 
+from blocklist import BlockList
 from cache_manager import CacheManager
 from path_config import PathConfig
 from slideshow_exceptions import (
@@ -44,6 +46,20 @@ class PhotoManager:
         self.album_name = self.config.get('album_name', 'photoframe')
         self.photos_cache = []
         self.cache_manager = CacheManager(self.config, self.path_config)
+
+        # "Never show again" list (persisted next to the other cache files)
+        self.blocklist = BlockList(self.path_config.get_custom_path('.photo_slideshow_blocklist.json', 'cache'))
+
+        # No-repeat shuffle: a shuffled "bag" of cache indices, refilled when empty.
+        self._bag: List[int] = []
+        self._bag_len = 0            # cache length the bag has been built against
+        self._bag_sig = None         # identity of the cache's first photo (detects a replaced list)
+        self._recent_partners = deque(maxlen=50)
+        self._recent_otd = deque(maxlen=50)
+
+        # "On this day" lookup, rebuilt lazily when the cache changes
+        self._otd_key = None
+        self._otd_by_day: Dict[tuple, List[int]] = {}
         self.last_cache_check = None
         self._personal_uuid_map = None
 
@@ -621,19 +637,105 @@ class PhotoManager:
             return cache[index]
         return None
     
+    # ---- photo selection ---------------------------------------------------------------
+    def is_blocked(self, photo) -> bool:
+        uuid = photo.get('uuid') if isinstance(photo, dict) else photo
+        return bool(uuid) and uuid in self.blocklist
+
+    def _refresh_bag(self, cache: List[Dict[str, Any]]) -> None:
+        """Keep the shuffle bag consistent with the cache (which only ever grows in place)."""
+        n = len(cache)
+        sig = cache[0].get('uuid') if n else None
+        if sig != self._bag_sig or n < self._bag_len:
+            # Different list (filters changed / reload) or it shrank: start a fresh cycle.
+            self._bag = list(range(n))
+            random.shuffle(self._bag)
+        elif n > self._bag_len:
+            # New photos were appended: mix them into the remaining bag at random positions.
+            for idx in range(self._bag_len, n):
+                self._bag.insert(random.randint(0, len(self._bag)), idx)
+        self._bag_sig, self._bag_len = sig, n
+
+    def _next_from_bag(self, cache: List[Dict[str, Any]]) -> int:
+        """Next index with no repeats until every photo has been shown once (skips blocked)."""
+        self._refresh_bag(cache)
+        for _ in range(2):                       # at most one refill
+            while self._bag:
+                idx = self._bag.pop()
+                if idx < len(cache) and not self.is_blocked(cache[idx]):
+                    return idx
+            self._bag = list(range(len(cache)))
+            random.shuffle(self._bag)
+        return random.randint(0, len(cache) - 1)   # everything blocked: don't loop forever
+
     def get_random_photo_index(self) -> int:
-        """Get a random photo index."""
-        if not self.photos_cache:
+        """Pick the next photo: optionally an "On this day" memory, else the no-repeat bag."""
+        cache = self.photos_cache or []
+        if not cache:
             return 0
-        return random.randint(0, len(self.photos_cache) - 1)
-    
+        mode = str(self.config.get('ON_THIS_DAY_MODE', 'off')).lower()
+        if mode in ('mixed', 'only'):
+            weight = 1.0 if mode == 'only' else float(self.config.get('ON_THIS_DAY_WEIGHT', 0.25))
+            if random.random() < weight:
+                idx = self.get_on_this_day_index()
+                if idx is not None:
+                    return idx
+        if self.config.get('SMART_SHUFFLE', True):
+            return self._next_from_bag(cache)
+        for _ in range(20):
+            idx = random.randint(0, len(cache) - 1)
+            if not self.is_blocked(cache[idx]):
+                return idx
+        return random.randint(0, len(cache) - 1)
+
+    def _on_this_day_map(self, cache) -> Dict[tuple, List[int]]:
+        key = (id(cache), len(cache))
+        if key != self._otd_key:
+            by_day: Dict[tuple, List[int]] = {}
+            for i, p in enumerate(cache):
+                d = p.get('date_taken')
+                if isinstance(d, datetime):
+                    by_day.setdefault((d.month, d.day), []).append(i)
+            self._otd_by_day, self._otd_key = by_day, key
+        return self._otd_by_day
+
+    def get_on_this_day_index(self, today: Optional[datetime] = None) -> Optional[int]:
+        """A random photo taken within +-ON_THIS_DAY_WINDOW_DAYS of today in an earlier year."""
+        cache = self.photos_cache or []
+        if not cache:
+            return None
+        today = today or datetime.now()
+        window = max(0, int(self.config.get('ON_THIS_DAY_WINDOW_DAYS', 3)))
+        by_day = self._on_this_day_map(cache)
+        candidates = []
+        for offset in range(-window, window + 1):
+            day = today + timedelta(days=offset)
+            for i in by_day.get((day.month, day.day), ()):
+                if i >= len(cache):
+                    continue
+                taken = cache[i].get('date_taken')
+                if taken.year != today.year and not self.is_blocked(cache[i]):
+                    candidates.append(i)
+        if not candidates:
+            return None
+        fresh = [i for i in candidates if cache[i].get('uuid') not in self._recent_otd]
+        choice = random.choice(fresh or candidates)
+        self._recent_otd.append(cache[choice].get('uuid'))
+        return choice
+
     def _get_random_portrait_index_by_type(self, media_types: List[str]) -> Optional[int]:
-        """Get a random portrait index for a specific media type."""
-        portrait_indices = [i for i, photo in enumerate(self.photos_cache)
-                          if photo.get('orientation') == 'portrait' and photo.get('media_type') in media_types]
+        """A random portrait index for the given media types: never blocked, not recently used."""
+        cache = self.photos_cache or []
+        portrait_indices = [i for i, photo in enumerate(cache)
+                            if photo.get('orientation') == 'portrait'
+                            and photo.get('media_type') in media_types
+                            and not self.is_blocked(photo)]
         if not portrait_indices:
             return None
-        return random.choice(portrait_indices)
+        fresh = [i for i in portrait_indices if cache[i].get('uuid') not in self._recent_partners]
+        choice = random.choice(fresh or portrait_indices)
+        self._recent_partners.append(cache[choice].get('uuid'))
+        return choice
 
     def get_random_portrait_image_index(self) -> Optional[int]:
         """Get a random portrait image index."""

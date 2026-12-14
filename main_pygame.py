@@ -210,6 +210,14 @@ class PygameSlideshowController:
                 except Exception as e:
                     self.logger.error(f"[PYGAME-MAIN] Error in timer advancement: {e}")
             
+            # Commands queued by the remote control, plus the sleep schedule, stall recovery
+            # and heartbeat. All run here so pygame is only ever touched from the main thread.
+            try:
+                self.controller.process_pending_commands()
+                self.controller.periodic_maintenance()
+            except Exception as e:
+                self.logger.error(f"[PYGAME-MAIN] Error in commands/maintenance: {e}", exc_info=True)
+
             # Check for voice-triggered commands (macOS/pygame thread safety)
             # Process all pending voice commands from queue
             if hasattr(self.controller, 'voice_command_queue'):
@@ -283,7 +291,9 @@ class PygameSlideshowController:
             pygame.K_n: 'n',
             pygame.K_b: 'b',
             pygame.K_f: 'f',
-            pygame.K_q: 'q'
+            pygame.K_q: 'q',
+            pygame.K_x: 'x',   # never show this photo again
+            pygame.K_u: 'u',   # undo the last never-show
         }
         
         if pygame_event.key in key_mapping:
@@ -347,6 +357,7 @@ def main() -> None:
         # Initialize settings window with controller and settings manager
         display_manager.set_controller(controller.controller, settings_manager)
         
+        controller.controller.start_remote_control()
         controller.start_slideshow()
         
     except KeyboardInterrupt:

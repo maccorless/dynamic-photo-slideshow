@@ -113,6 +113,41 @@
           "label": "Portrait Pairing",
           "description": "Automatically pair portrait-oriented photos side-by-side for better display.",
           "default": true
+        },
+        "SMART_SHUFFLE": {
+          "type": "boolean",
+          "label": "No Repeats",
+          "description": "Show every photo once before any photo repeats.",
+          "default": true
+        },
+        "ON_THIS_DAY_MODE": {
+          "type": "enum",
+          "label": "On This Day",
+          "description": "Memories: photos taken around today's date in earlier years. off, mixed (some slides) or only.",
+          "default": "off",
+          "options": [
+            "off",
+            "mixed",
+            "only"
+          ]
+        },
+        "ON_THIS_DAY_WEIGHT": {
+          "type": "float",
+          "label": "Memory Share",
+          "description": "In mixed mode, the chance (0-1) that a slide is a memory.",
+          "default": 0.25,
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.05
+        },
+        "ON_THIS_DAY_WINDOW_DAYS": {
+          "type": "integer",
+          "label": "Memory Window",
+          "description": "Days either side of today that count as 'this day'.",
+          "default": 3,
+          "min": 0,
+          "max": 30,
+          "unit": "days"
         }
       }
     },
@@ -225,6 +260,72 @@
             "WARNING",
             "ERROR"
           ]
+        },
+        "STALL_RECOVERY_ENABLED": {
+          "type": "boolean",
+          "label": "Auto Recover",
+          "description": "Force a new slide if the show silently stops advancing.",
+          "default": true
+        }
+      }
+    },
+    "schedule": {
+      "label": "Schedule",
+      "settings": {
+        "SCHEDULE_ENABLED": {
+          "type": "boolean",
+          "label": "Night Sleep",
+          "description": "Blank the frame overnight. Any key or the remote wakes it until the window ends.",
+          "default": false
+        },
+        "SCHEDULE_SLEEP_START": {
+          "type": "string",
+          "label": "Sleep From",
+          "description": "Time the frame goes to sleep (24h HH:MM).",
+          "default": "23:00",
+          "format": "hhmm"
+        },
+        "SCHEDULE_SLEEP_END": {
+          "type": "string",
+          "label": "Wake At",
+          "description": "Time the frame wakes up (24h HH:MM).",
+          "default": "07:00",
+          "format": "hhmm"
+        },
+        "SCHEDULE_DISPLAY_SLEEP": {
+          "type": "boolean",
+          "label": "Sleep Display",
+          "description": "Also put the Mac's display to sleep (not just black) while asleep.",
+          "default": false
+        }
+      }
+    },
+    "remote": {
+      "label": "Remote",
+      "settings": {
+        "REMOTE_CONTROL_ENABLED": {
+          "type": "boolean",
+          "label": "Phone Remote",
+          "description": "Serve a control page on your network. Needs restart. Read the security notes in remote_server.py.",
+          "default": false,
+          "requires_restart": true
+        },
+        "REMOTE_CONTROL_PORT": {
+          "type": "integer",
+          "label": "Remote Port",
+          "description": "TCP port for the remote page.",
+          "default": 8765,
+          "min": 1024,
+          "max": 65535,
+          "requires_restart": true
+        },
+        "REMOTE_CONTROL_BIND": {
+          "type": "string",
+          "label": "Remote Address",
+          "description": "0.0.0.0 = whole network, 127.0.0.1 = this Mac only.",
+          "default": "0.0.0.0",
+          "format": "host",
+          "requires_restart": true
         }
       }
     }

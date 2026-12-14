@@ -1324,6 +1324,16 @@ class PygameDisplayManager:
             import traceback
             self.logger.error(f"Traceback: {traceback.format_exc()}")
     
+    def blank_screen(self) -> None:
+        """Fill the screen black (used while the frame is asleep). Main thread only."""
+        with self._surface_lock:
+            if self.screen and pygame.display.get_surface():
+                try:
+                    self.screen.fill(self.BLACK)
+                    pygame.display.flip()
+                except pygame.error as e:
+                    self.logger.warning(f"[BLANK] Could not blank the screen: {e}")
+
     def clear_countdown_timer(self) -> None:
         """Clear countdown timer overlay and reset state (thread-safe)."""
         import threading

@@ -164,3 +164,18 @@ class SettingsPersistenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StringFormatTests(unittest.TestCase):
+    def test_time_and_host_formats_agree_between_schema_and_config(self):
+        sm = _manager_for_schema()
+        v = _cfg_validator()
+        for name, group in (("SCHEDULE_SLEEP_START", "schedule"), ("SCHEDULE_SLEEP_END", "schedule"),
+                            ("REMOTE_CONTROL_BIND", "remote")):
+            probes = ["23:00", "7:05", "24:00", "12:60", "noon", "", "0.0.0.0", "127.0.0.1",
+                      "localhost", "999.1.1.1", "::1"]
+            for value in probes:
+                self.assertEqual(sm.validate_setting(group, name, value), v(name, value),
+                                 f"{name}={value!r}: schema and config.py disagree")
+        self.assertTrue(sm.validate_setting("schedule", "SCHEDULE_SLEEP_START", "23:00"))
+        self.assertFalse(sm.validate_setting("schedule", "SCHEDULE_SLEEP_START", "25:00"))

@@ -243,6 +243,15 @@ class SettingsManager:
         elif setting_type == "string":
             if not isinstance(value, str):
                 return False
+            fmt = setting_schema.get("format")
+            if fmt == "hhmm":
+                from schedule import is_valid_hhmm
+                if not is_valid_hhmm(value):
+                    return False
+            elif fmt == "host":
+                from config import is_valid_bind
+                if not is_valid_bind(value):
+                    return False
         
         elif setting_type == "enum":
             if value not in setting_schema["options"]:
