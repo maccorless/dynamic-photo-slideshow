@@ -8,10 +8,12 @@ CACHE_DIR="${PHOTO_SLIDESHOW_CACHE_DIR:-${PHOTO_SLIDESHOW_BASE_DIR:-$HOME}}"
 HEALTH="$CACHE_DIR/.photo_slideshow_health.json"
 MAX_AGE="${WATCHDOG_MAX_AGE:-180}"      # seconds without a heartbeat before we act
 LOG="${WATCHDOG_LOG:-$HOME/.photo_slideshow_watchdog.log}"
+PGREP_PATTERN="${WATCHDOG_PGREP_PATTERN:-main_pygame.py}"
+DRY_RUN="${WATCHDOG_DRY_RUN:-}"         # 1 = print OK/RESTART and exit; touch nothing (used by tests)
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
 
-running_pid="$(pgrep -f 'main_pygame.py' | head -1 || true)"
+running_pid="$(pgrep -f "$PGREP_PATTERN" | head -1 || true)"
 age=999999
 if [ -f "$HEALTH" ]; then
     mtime=$(stat -f %m "$HEALTH")
@@ -19,7 +21,13 @@ if [ -f "$HEALTH" ]; then
 fi
 
 if [ -n "$running_pid" ] && [ "$age" -le "$MAX_AGE" ]; then
+    [ "$DRY_RUN" = "1" ] && echo OK
     exit 0      # healthy
+fi
+
+if [ "$DRY_RUN" = "1" ]; then
+    echo RESTART
+    exit 0
 fi
 
 # During the sleep schedule the app still writes heartbeats, so a stale file means a real problem.

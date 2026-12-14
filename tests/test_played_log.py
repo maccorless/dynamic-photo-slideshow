@@ -286,3 +286,102 @@ class TestPlayedLog(PlayedLogBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPlayedLogResilience(PlayedLogBase):
+    def test_close_twice_is_safe(self):
+        log = self.make()
+        log.record_play("u", "a", "photo", "shown")
+        log.close()
+        log.close()
+
+    def test_readonly_db_drops_without_raising(self):
+        log = self.make()
+        log.record_play("u", "a", "photo", "shown")
+        self.assertTrue(log.flush(2))
+        files = [p for p in self.dir.iterdir() if p.name.startswith("played.db")]
+        for p in files:
+            os.chmod(p, 0o444)
+        os.chmod(self.dir, 0o555)
+        try:
+            t0 = time.monotonic()
+            for _ in range(20):
+                log.record_play("u", "a", "photo", "shown")
+            self.assertLess(time.monotonic() - t0, 0.5)
+            log.flush(1)
+            self.assertIsInstance(log.summary(), dict)
+        finally:
+            os.chmod(self.dir, 0o755)
+            for p in files:
+                os.chmod(p, 0o644)
+
+    def test_locked_db_does_not_block_and_recovers(self):
+        t_start = time.monotonic()
+        log = self.make()
+        log.record_play("u", "before", "photo", "shown")
+        self.assertTrue(log.flush(2))
+        locker = sqlite3.connect(str(self.path), timeout=0.1, isolation_level=None)
+        locker.execute("BEGIN EXCLUSIVE")
+        try:
+            t0 = time.monotonic()
+            log.record_play("u", "during", "photo", "shown")
+            self.assertLess(time.monotonic() - t0, 0.2)
+            time.sleep(0.5)             # let the writer hit the lock a few times
+            self.assertTrue(log.ok, "a lock must not permanently disable the log")
+        finally:
+            locker.execute("ROLLBACK")
+            locker.close()
+        log.record_play("u", "after", "photo", "shown")
+        self.assertTrue(log.flush(3))
+        self.assertGreaterEqual(log.summary()["shown_total"], 2)
+        rows = sqlite3.connect(str(self.path)).execute(
+            "SELECT filename FROM plays").fetchall()
+        self.assertIn(("after",), rows)
+        self.assertLess(time.monotonic() - t_start, 3.5)
+
+    def test_valid_header_corrupt_body_moved_aside(self):
+        log = self.make()
+        for i in range(30):
+            log.record_play(f"u{i}", "a", "photo", "shown")
+        log.flush(2)
+        log.close()
+        for suffix in ("-wal", "-shm"):
+            Path(str(self.path) + suffix).unlink(missing_ok=True)
+        data = bytearray(self.path.read_bytes())
+        self.assertGreater(len(data), 8192)
+        for i in range(4096, len(data), 7):
+            data[i] = 0xFF
+        self.path.write_bytes(bytes(data))
+        Path(str(self.path) + "-wal").write_bytes(b"junk")
+        log2 = self.make()
+        self.assertTrue(log2.ok)
+        names = [p.name for p in self.dir.iterdir()]
+        self.assertTrue(any(n.startswith("played.db.corrupt-") for n in names), names)
+        log2.record_play("u", "a", "photo", "shown")
+        self.assertTrue(log2.flush(2))   # recreated DB is usable
+
+    def test_operational_error_does_not_move_files(self):
+        log = self.make()
+        log.record_play("u", "a", "photo", "shown")
+        log.flush(2)
+        log.close()
+        with mock.patch.object(PlayedLog, "_connect",
+                               side_effect=sqlite3.OperationalError("database is locked")):
+            log2 = self.make()
+        self.assertFalse(log2.ok)
+        names = [p.name for p in self.dir.iterdir()]
+        self.assertFalse(any("corrupt" in n for n in names), names)
+        self.assertTrue(self.path.exists())
+
+    def test_lock_errors_never_disable_the_log(self):
+        log = self.make()
+        with mock.patch.object(log, "_write_batch",
+                               side_effect=sqlite3.OperationalError("database is locked")):
+            for _ in range(8):
+                log.record_play("u", "a", "photo", "shown")
+                log.flush(2)
+            self.assertTrue(log.ok)
+        self.assertEqual(log.dropped, 8)
+        log.record_play("u", "ok", "photo", "shown")
+        self.assertTrue(log.flush(2))
+        self.assertEqual(log.summary()["shown_total"], 1)

@@ -40,6 +40,11 @@ CREATE TABLE IF NOT EXISTS photo_state(
 """
 
 
+def _is_lock_error(e: Exception) -> bool:
+    msg = str(e).lower()
+    return isinstance(e, sqlite3.OperationalError) and ("locked" in msg or "busy" in msg)
+
+
 class PlayedLog:
     def __init__(self, path: Optional[Path], retention_days: int = 365,
                  clock: Callable[[], float] = time.time, queue_max: int = 1000):
@@ -300,8 +305,12 @@ class PlayedLog:
                 else:
                     self._count_dropped(len(batch))
             except Exception as e:
-                failures += 1
                 self._count_dropped(len(batch))
+                if _is_lock_error(e):
+                    # Another process holds the file; drop this batch but keep trying later.
+                    self._warn(f"Played log busy, batch dropped: {e}")
+                    continue
+                failures += 1
                 self._warn(f"Played log write failed ({failures}/{MAX_CONSECUTIVE_FAILURES}): {e}")
                 if failures >= MAX_CONSECUTIVE_FAILURES:
                     self.ok = False
