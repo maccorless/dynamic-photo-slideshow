@@ -1146,6 +1146,77 @@ class PhotoManager:
         thread.start()
         self.logger.debug(f"Prefetching {len(items_to_prefetch)} upcoming items in background")
     
+    # ---- iCloud export cache -------------------------------------------------------------------
+    EXPORT_CACHE_MAX_BYTES = 4 * 1024 ** 3          # prune the oldest exports beyond ~4 GB
+    _last_prune = 0.0
+
+    @staticmethod
+    def _export_cache_root() -> str:
+        return os.path.join(os.path.expanduser('~'), '.photo_slideshow_cache')
+
+    def _atomic_export(self, osxphoto, cache_dir: str, filename: str, **kwargs) -> List[str]:
+        """Export into a private temp folder, then move the finished file into place.
+
+        A crash or timeout mid-download can therefore never leave a truncated file under the
+        final name (which later runs would trust as a valid cached export).
+        """
+        import shutil
+        tmp_dir = tempfile.mkdtemp(prefix='.part-', dir=cache_dir)
+        try:
+            paths = osxphoto.export(tmp_dir, filename=filename, overwrite=True, **kwargs)
+            final = []
+            for src in paths or []:
+                if not os.path.exists(src) or os.path.getsize(src) == 0:
+                    continue
+                dest = os.path.join(cache_dir, os.path.basename(src))
+                os.replace(src, dest)
+                final.append(dest)
+            self._maybe_prune_export_cache()
+            return final
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _maybe_prune_export_cache(self, min_interval: float = 3600.0) -> None:
+        if time.time() - PhotoManager._last_prune >= min_interval:
+            PhotoManager._last_prune = time.time()
+            self.prune_export_cache()
+
+    def prune_export_cache(self, max_bytes: Optional[int] = None) -> int:
+        """Delete the least recently used exported files until the cache fits. Returns bytes freed.
+        Also removes leftover .part-* folders from interrupted exports."""
+        import shutil
+        limit = self.EXPORT_CACHE_MAX_BYTES if max_bytes is None else max_bytes
+        root, files, freed = self._export_cache_root(), [], 0
+        try:
+            for sub in ('photos', 'videos', 'images'):
+                folder = os.path.join(root, sub)
+                if not os.path.isdir(folder):
+                    continue
+                for name in os.listdir(folder):
+                    path = os.path.join(folder, name)
+                    if name.startswith('.part-'):
+                        if time.time() - os.path.getmtime(path) > 3600:     # stale, not in progress
+                            shutil.rmtree(path, ignore_errors=True)
+                        continue
+                    if os.path.isfile(path):
+                        st = os.stat(path)
+                        files.append((max(st.st_atime, st.st_mtime), st.st_size, path))
+            total = sum(size for _, size, _ in files)
+            for _, size, path in sorted(files):
+                if total <= limit:
+                    break
+                try:
+                    os.unlink(path)
+                    total -= size
+                    freed += size
+                except OSError:
+                    pass
+            if freed:
+                self.logger.info(f"Pruned {freed // (1024 * 1024)} MB from the iCloud export cache")
+        except Exception as e:
+            self.logger.warning(f"Export cache prune failed: {e}")
+        return freed
+
     def _export_photo_temporarily(self, photo_data: Dict[str, Any]) -> Optional[str]:
         """Export a photo from Apple Photos (iCloud) to a temporary location with caching."""
         if not photo_data.get('needs_export'):
@@ -1192,7 +1263,7 @@ class PhotoManager:
             
             # Export to cache directory with UUID filename
             self.logger.debug(f"[EXPORT-DEBUG] About to call osxphoto.export() with cache_dir={cache_dir}, filename={photo_uuid}{file_ext}")
-            export_paths = osxphoto.export(cache_dir, filename=f"{photo_uuid}{file_ext}", overwrite=True, use_photos_export=True)
+            export_paths = self._atomic_export(osxphoto, cache_dir, f"{photo_uuid}{file_ext}", use_photos_export=True)
             self.logger.debug(f"[EXPORT-DEBUG] osxphoto.export() returned: {export_paths}")
             
             export_time = time.time() - start_time
@@ -1258,7 +1329,7 @@ class PhotoManager:
             
             # Export to cache directory with UUID filename
             self.logger.info(f"[EXPORT-DEBUG] About to call osxphoto.export() with cache_dir={cache_dir}, filename={photo_uuid}.mov")
-            export_paths = osxphoto.export(cache_dir, filename=f"{photo_uuid}.mov", overwrite=True)
+            export_paths = self._atomic_export(osxphoto, cache_dir, f"{photo_uuid}.mov")
             self.logger.info(f"[EXPORT-DEBUG] osxphoto.export() returned: {export_paths}")
             
             export_time = time.time() - start_time
@@ -1323,7 +1394,7 @@ class PhotoManager:
             self.logger.info(f"Exporting image from iCloud: {photo_data.get('filename', 'unknown')}...")
 
             # Export to cache directory with UUID filename
-            export_paths = osxphoto.export(cache_dir, filename=f"{photo_uuid}{file_ext}", overwrite=True)
+            export_paths = self._atomic_export(osxphoto, cache_dir, f"{photo_uuid}{file_ext}")
 
             export_time = time.time() - start_time
 

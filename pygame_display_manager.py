@@ -9,7 +9,7 @@ import os
 import time
 import threading
 from typing import Dict, Any, Optional, List, Union
-from PIL import Image
+from PIL import Image, ImageOps
 from pyvidplayer2 import Video
 from pyvidplayer2.ffmpeg_reader import FFMPEGReader
 
@@ -97,6 +97,10 @@ class PygameDisplayManager:
         self._voice_command_text = None
         self._voice_command_timer = None
         self._voice_command_lock = threading.Lock()
+        self._voice_overlay_until = 0.0
+        self._pending_countdown = None      # set by any thread, drawn by tick_overlays (main thread)
+        self._base_frame = None             # copy of the slide before overlays, to restore the corner
+        self._drawn_overlays = (None, None)
         
         # Surface rendering lock for thread safety
         self._surface_lock = threading.Lock()
@@ -228,16 +232,7 @@ class PygameDisplayManager:
                 else:
                     raise e
             
-            # Handle rotation based on EXIF
-            if hasattr(pil_image, '_getexif') and pil_image._getexif() is not None:
-                exif = pil_image._getexif()
-                orientation = exif.get(274)  # Orientation tag
-                if orientation == 3:
-                    pil_image = pil_image.rotate(180, expand=True)
-                elif orientation == 6:
-                    pil_image = pil_image.rotate(270, expand=True)
-                elif orientation == 8:
-                    pil_image = pil_image.rotate(90, expand=True)
+            pil_image = self._normalize_image(pil_image)
             
             # Resize image to fit screen while maintaining aspect ratio
             img_w, img_h = pil_image.size
@@ -336,16 +331,7 @@ class PygameDisplayManager:
                         self.logger.error(f"[PAIRED-DISPLAY] Failed to load photo {i+1}: {e}")
                         raise e
                 
-                # Handle rotation
-                if hasattr(pil_image, '_getexif') and pil_image._getexif() is not None:
-                    exif = pil_image._getexif()
-                    orientation = exif.get(274)
-                    if orientation == 3:
-                        pil_image = pil_image.rotate(180, expand=True)
-                    elif orientation == 6:
-                        pil_image = pil_image.rotate(270, expand=True)
-                    elif orientation == 8:
-                        pil_image = pil_image.rotate(90, expand=True)
+                pil_image = self._normalize_image(pil_image)
                 
                 # Resize to fit half screen
                 img_w, img_h = pil_image.size
@@ -741,10 +727,6 @@ class PygameDisplayManager:
                 elapsed_time = time.time() - start_time
                 remaining_time = max(0, int(slide_timer - elapsed_time))
                 self._add_video_overlays(video_path, remaining_time, self.current_video_overlays)
-                
-                # Update countdown display for videos
-                if self.config.get('show_countdown_timer', False):
-                    self.show_countdown(remaining_time)
                 
                 # Update display to show video frame
                 pygame.display.flip()
@@ -1160,39 +1142,15 @@ class PygameDisplayManager:
         # This approach prevents black screen issues while ensuring overlay disappears
         pass
     
+    VOICE_OVERLAY_SECONDS = 1.5
+
     def show_voice_command_overlay(self, command: str) -> None:
-        """Show voice command feedback overlay in top-right corner (photos only).
-        
-        Args:
-            command: The command to display (e.g., 'next', 'stop', 'resume')
-        """
-        try:
-            # Only show for photos (not videos to avoid threading issues)
-            if self.video_playing:
-                self.logger.debug(f"[VOICE-OVERLAY] Skipping overlay for video (command: {command})")
-                return
-            
-            with self._voice_command_lock:
-                # Cancel any existing timer
-                if self._voice_command_timer:
-                    self._voice_command_timer.cancel()
-                
-                # Store command text
-                self._voice_command_text = command.upper()
-                self.logger.debug(f"[VOICE-OVERLAY] Showing command: {self._voice_command_text}")
-                
-                # Draw the overlay immediately
-                self._draw_voice_command_overlay()
-                pygame.display.flip()
-                
-                # Schedule auto-clear after 1.5 seconds
-                self._voice_command_timer = threading.Timer(1.5, self._clear_voice_command_overlay)
-                self._voice_command_timer.daemon = True
-                self._voice_command_timer.start()
-        
-        except Exception as e:
-            self.logger.error(f"Error showing voice command overlay: {e}")
-    
+        """Request a short on-screen confirmation of a voice command. Safe from any thread:
+        it only stores state; the main loop draws it (see tick_overlays)."""
+        with self._voice_command_lock:
+            self._voice_command_text = str(command).upper()
+            self._voice_overlay_until = time.time() + self.VOICE_OVERLAY_SECONDS
+
     def _draw_voice_command_overlay(self) -> None:
         """Draw voice command overlay in top-right corner (above countdown)."""
         try:
@@ -1219,18 +1177,6 @@ class PygameDisplayManager:
             
         except Exception as e:
             self.logger.error(f"Error drawing voice command overlay: {e}")
-    
-    def _clear_voice_command_overlay(self) -> None:
-        """Clear voice command overlay (called by timer)."""
-        try:
-            with self._voice_command_lock:
-                if self._voice_command_text:
-                    self.logger.debug(f"[VOICE-OVERLAY] Auto-clearing command: {self._voice_command_text}")
-                    self._voice_command_text = None
-                    # Note: Overlay will be cleared on next display update (countdown or video frame)
-        
-        except Exception as e:
-            self.logger.error(f"Error clearing voice command overlay: {e}")
     
     def _redisplay_current_photo(self, slide: dict) -> None:
         """Re-display the current photo to clear overlays."""
@@ -1261,106 +1207,89 @@ class PygameDisplayManager:
             self.logger.error(f"Traceback: {traceback.format_exc()}")
     
     def show_countdown(self, remaining_seconds: int, manager_id: str = "UNKNOWN") -> None:
-        """Show countdown timer overlay in top-right corner (thread-safe)."""
+        """Record the seconds left on the slide. Safe from any thread: it only stores a number;
+        the main loop draws it (see tick_overlays)."""
+        if remaining_seconds and remaining_seconds > 0 and self.config.get('show_countdown_timer', False):
+            self._pending_countdown = int(remaining_seconds)
+
+    def tick_overlays(self) -> bool:
+        """Draw the countdown and voice-command overlays. MAIN THREAD ONLY (call every loop).
+
+        The slide as first shown is remembered, and the top-right corner is restored from it
+        before redrawing, so a changing number never leaves black patches on the photo.
+        Returns True if the screen was updated.
+        """
+        if self.video_playing or not self.screen or not pygame.display.get_surface():
+            return False
+        with self._voice_command_lock:
+            voice = self._voice_command_text if time.time() < self._voice_overlay_until else None
+            if self._voice_command_text and voice is None:
+                self._voice_command_text = None
+        wanted = (self._pending_countdown, voice)
+        if wanted == self._drawn_overlays:
+            return False
         try:
-            if not self.config.get('show_countdown_timer', False):
-                return
-            
-            # Validate pygame screen is initialized
-            if not self.screen or not pygame.display.get_surface():
-                return
-            
-            if remaining_seconds <= 0:
-                return
-            
-            # Use thread lock to prevent concurrent surface operations
             with self._surface_lock:
-                # Validate surface again inside lock
-                if not self.screen or not pygame.display.get_surface():
-                    return
-                
-                # Only update countdown text when value changes to prevent flicker
-                if remaining_seconds != self._last_countdown:
-                    # Clear the previous countdown area if it exists
-                    if self._countdown_rect:
-                        try:
-                            # Create a slightly larger rectangle to ensure complete clearing
-                            clear_rect = self._countdown_rect.inflate(10, 10)
-                            pygame.draw.rect(self.screen, self.BLACK, clear_rect)
-                        except pygame.error as e:
-                            self.logger.debug(f"Error clearing countdown rect: {e}")
-                            self._countdown_rect = None
-                    
-                    countdown_text = f"{remaining_seconds}s"
-                    try:
-                        self._countdown_text = self.font.render(countdown_text, True, self.WHITE)
-                        self._countdown_rect = self._countdown_text.get_rect(topright=(self.screen_width - 50, 50))
-                        self._last_countdown = remaining_seconds
-                    except pygame.error as e:
-                        self.logger.error(f"Error rendering countdown text: {e}")
-                        self._reset_countdown_state()
-                        return
-                
-                # Render countdown to screen buffer
-                if self._countdown_text and self._countdown_rect:
-                    try:
-                        self.screen.blit(self._countdown_text, self._countdown_rect)
-                        
-                        # Also render voice command overlay if active (thread-safe)
-                        with self._voice_command_lock:
-                            if self._voice_command_text:
-                                self._draw_voice_command_overlay()
-                        
-                        # Only call flip() for photos (videos handle their own display updates)
-                        video_state = getattr(self, 'video_playing', False)
-                        if not video_state:
-                            pygame.display.flip()
-                    except pygame.error as e:
-                        self.logger.error(f"Error blitting countdown: {e}")
-                        self._reset_countdown_state()
-                
-        except Exception as e:
-            self.logger.error(f"Unexpected error showing countdown: {e}")
-            import traceback
-            self.logger.error(f"Traceback: {traceback.format_exc()}")
-    
+                if self._base_frame is None:
+                    if self._drawn_overlays != (None, None):
+                        return False          # something else redrew; wait for the next slide
+                    self._base_frame = self.screen.copy()
+                corner = pygame.Rect(max(0, self.screen_width - 420), 0, 420, 130)
+                self.screen.blit(self._base_frame, corner.topleft, corner)
+                if self._pending_countdown:
+                    self._countdown_text = self.font.render(f"{self._pending_countdown}s", True, self.WHITE)
+                    self._countdown_rect = self._countdown_text.get_rect(topright=(self.screen_width - 50, 50))
+                    bg = self._countdown_rect.inflate(10, 5)
+                    shade = pygame.Surface(bg.size)
+                    shade.set_alpha(128)
+                    self.screen.blit(shade, bg.topleft)
+                    self.screen.blit(self._countdown_text, self._countdown_rect)
+                    self._last_countdown = self._pending_countdown
+                if voice:
+                    self._draw_voice_command_overlay()
+                pygame.display.flip()
+            self._drawn_overlays = wanted
+            return True
+        except pygame.error as e:
+            self.logger.warning(f"[OVERLAY] Could not draw overlays: {e}")
+            return False
+
+    @staticmethod
+    def _normalize_image(pil_image):
+        """Apply every EXIF orientation (incl. mirrored ones) and convert to RGB for pygame."""
+        try:
+            pil_image = ImageOps.exif_transpose(pil_image)
+        except Exception:
+            pass                      # corrupt EXIF: show the image unrotated
+        if pil_image.mode != 'RGB':
+            pil_image = pil_image.convert('RGB')
+        return pil_image
+
     def blank_screen(self) -> None:
         """Fill the screen black (used while the frame is asleep). Main thread only."""
         with self._surface_lock:
             if self.screen and pygame.display.get_surface():
                 try:
+                    self._reset_countdown_state()
                     self.screen.fill(self.BLACK)
                     pygame.display.flip()
                 except pygame.error as e:
                     self.logger.warning(f"[BLANK] Could not blank the screen: {e}")
 
     def clear_countdown_timer(self) -> None:
-        """Clear countdown timer overlay and reset state (thread-safe)."""
-        import threading
-        thread_id = threading.current_thread().ident
-        self.logger.info(f"[COUNTDOWN-CLEAR] Thread-{thread_id}: Clearing countdown state - last_countdown: {self._last_countdown}")
-        
-        with self._surface_lock:
-            # Clear the countdown area if it exists
-            if self._countdown_rect and self.screen and pygame.display.get_surface():
-                try:
-                    clear_rect = self._countdown_rect.inflate(10, 10)
-                    pygame.draw.rect(self.screen, self.BLACK, clear_rect)
-                    pygame.display.flip()
-                except pygame.error as e:
-                    self.logger.warning(f"[COUNTDOWN-CLEAR] Error clearing countdown: {e}")
-            
-            self._last_countdown = None
-            self._countdown_text = None
-            self._countdown_rect = None
-    
+        """Forget the countdown (e.g. when a slide ends). Does not draw, so any thread may call it;
+        the next tick_overlays() or new slide repaints the corner."""
+        self._pending_countdown = None
+
     def _reset_countdown_state(self) -> None:
-        """Reset countdown state when starting a new slide."""
-        self.logger.debug(f"[COUNTDOWN-RESET] Resetting countdown state - was: {self._last_countdown}")
+        """New slide: forget the countdown and the remembered base frame."""
         self._last_countdown = None
         self._countdown_text = None
         self._countdown_rect = None
-    
+        self._pending_countdown = None
+        self._base_frame = None
+        self._drawn_overlays = (None, None)
+
     # REMOVED: Duplicate _add_video_overlays method that overrides the proper one above
     
     def _render_slideshow_countdown(self, slideshow_timer: int) -> None:

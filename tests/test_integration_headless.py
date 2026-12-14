@@ -225,6 +225,54 @@ class HeadlessSlideshowTests(unittest.TestCase):
         self.assertFalse(self.c.is_asleep)
         self.assertFalse(self.screen_is_black())
 
+    # ---- overlays are drawn on the main thread only -----------------------------------------------
+    def corner_pixels(self):
+        surf = pygame.display.get_surface()
+        r = pygame.Rect(surf.get_width() - 420, 0, 420, 130)
+        return surf.subsurface(r).copy()
+
+    def test_countdown_set_from_a_thread_is_drawn_by_the_main_thread_and_restores_the_photo(self):
+        import threading
+        self.cfg.config["show_countdown_timer"] = True
+        self.show_next()
+        self.c.current_timer_manager.cancel_all_timers(wait_for_threads=True)   # no real timer noise
+        d = self.display
+        d._pending_countdown = None
+        d.tick_overlays()
+        clean = pygame.image.tobytes(self.corner_pixels(), "RGB")
+        flips = []
+        real_flip = pygame.display.flip
+        pygame.display.flip = lambda: flips.append(threading.current_thread()) or real_flip()
+        try:
+            t = threading.Thread(target=lambda: d.show_countdown(4)); t.start(); t.join()
+            self.assertEqual(flips, [], "a background thread drew to the screen")
+            self.assertTrue(d.tick_overlays())
+            self.assertEqual(flips, [threading.main_thread()])
+            self.assertNotEqual(pygame.image.tobytes(self.corner_pixels(), "RGB"), clean)
+            self.assertFalse(d.tick_overlays())            # unchanged: no redundant redraw
+            d.clear_countdown_timer()
+            self.assertTrue(d.tick_overlays())
+            self.assertEqual(pygame.image.tobytes(self.corner_pixels(), "RGB"), clean,
+                             "clearing the countdown left a patch on the photo")
+        finally:
+            pygame.display.flip = real_flip
+
+    def test_voice_overlay_appears_then_expires_without_a_timer_thread(self):
+        import threading
+        self.show_next(); d = self.display
+        self.c.current_timer_manager.cancel_all_timers(wait_for_threads=True)
+        d._pending_countdown = None
+        d.tick_overlays()
+        clean = pygame.image.tobytes(self.corner_pixels(), "RGB")
+        before = threading.active_count()
+        d.show_voice_command_overlay("next")
+        self.assertEqual(threading.active_count(), before)
+        self.assertTrue(d.tick_overlays())
+        self.assertNotEqual(pygame.image.tobytes(self.corner_pixels(), "RGB"), clean)
+        d._voice_overlay_until = 0                         # time passes
+        self.assertTrue(d.tick_overlays())
+        self.assertEqual(pygame.image.tobytes(self.corner_pixels(), "RGB"), clean)
+
     # ---- commands / status ----------------------------------------------------------------------
     def test_remote_commands_drive_the_real_controller(self):
         self.show_next()

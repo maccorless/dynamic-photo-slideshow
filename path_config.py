@@ -28,20 +28,29 @@ class PathConfig:
             log_dir: Directory for log files
         """
         # Set base directory
-        self.base_dir = base_dir or Path.home()
-        
+        self.base_dir = self._expand(base_dir) or Path.home()
+
         # Set specific directories with fallbacks
-        self.config_dir = config_dir or self.base_dir
-        self.cache_dir = cache_dir or self.base_dir
-        self.log_dir = log_dir or self.base_dir
+        self.config_dir = self._expand(config_dir) or self.base_dir
+        self.cache_dir = self._expand(cache_dir) or self.base_dir
+        self.log_dir = self._expand(log_dir) or self.base_dir
         
         # Ensure directories exist
         self._ensure_directories()
     
+    @staticmethod
+    def _expand(path) -> Optional[Path]:
+        """Expand '~' (and make absolute) so env/config paths like ~/frame work."""
+        if path is None or str(path) == '':
+            return None
+        return Path(os.path.expanduser(str(path))).absolute()
+
     def _ensure_directories(self):
-        """Ensure all configured directories exist."""
+        """Ensure all configured directories exist. Directories we create are private (0700);
+        existing ones (e.g. your home folder) are never re-permissioned."""
         for directory in [self.config_dir, self.cache_dir, self.log_dir]:
-            directory.mkdir(parents=True, exist_ok=True)
+            if not directory.exists():
+                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     
     @property
     def config_file(self) -> Path:
@@ -150,9 +159,11 @@ class PathConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, str]) -> 'PathConfig':
         """Create PathConfig from dictionary."""
+        base = data.get('base_dir')
+        # Directories not listed fall back to base_dir (as in __init__), not to the home folder.
         return cls(
-            base_dir=Path(data.get('base_dir', Path.home())),
-            config_dir=Path(data.get('config_dir', Path.home())),
-            cache_dir=Path(data.get('cache_dir', Path.home())),
-            log_dir=Path(data.get('log_dir', Path.home()))
+            base_dir=Path(base) if base else None,
+            config_dir=Path(data['config_dir']) if data.get('config_dir') else None,
+            cache_dir=Path(data['cache_dir']) if data.get('cache_dir') else None,
+            log_dir=Path(data['log_dir']) if data.get('log_dir') else None,
         )
