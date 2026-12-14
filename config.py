@@ -21,7 +21,6 @@ class SlideshowConfig:
         "FILTER_PLACES": [],
         "FILTER_KEYWORD": [],
         "FILTER_AND_OR": "AND",
-        "max_photos_limit": 500,
         "shuffle_photos": True,
         "PHOTO_TIMER": 10,
         "PORTRAIT_PHOTO_PAIRING": True,
@@ -125,12 +124,34 @@ class SlideshowConfig:
             self.logger.error(f"Error loading config file: {e}. Using defaults.")
             self.config = self.DEFAULT_CONFIG.copy()
     
+    # Keys validated by shape. (bool is a subclass of int in Python, so ints exclude it.)
+    BOOL_KEYS = (
+        "FORCE_CACHE_REFRESH", "DEBUG_SCALING", "LOGGING_VERBOSE", "PORTRAIT_PHOTO_PAIRING",
+        "shuffle_photos", "show_countdown_timer", "show_date_overlay", "show_location_overlay",
+        "voice_commands_enabled", "AUDIO_ENABLED", "video_test_mode", "video_playback_enabled",
+        "video_auto_play", "video_loop", "video_thumbnail_enabled",
+    )
+    POSITIVE_INT_KEYS = (
+        "max_recent_photos", "fallback_photo_limit", "min_fallback_photos",
+        "progress_log_interval", "download_batch_size", "cache_refresh_check_interval",
+        "new_photo_check_interval", "NAV_HISTORY_SIZE",
+    )
+    STRING_LIST_KEYS = ("FILTER_PEOPLE", "FILTER_PLACES", "FILTER_KEYWORD")
+
+    @staticmethod
+    def _is_int(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    @staticmethod
+    def _is_number(value: Any) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
     def _validate_config_value(self, key: str, value: Any) -> bool:
         """Validate a configuration value."""
         if key == "PHOTO_TIMER":
-            return isinstance(value, int) and 1 <= value <= 86400
+            return self._is_int(value) and 1 <= value <= 86400
         elif key == "CACHE_SIZE_LIMIT_GB":
-            return isinstance(value, int) and 1 <= value <= 100
+            return self._is_int(value) and 1 <= value <= 100
         elif key in self.VALID_VALUES:
             return value in self.VALID_VALUES[key]
         elif key == "MONITOR_RESOLUTION":
@@ -143,27 +164,31 @@ class SlideshowConfig:
                 except ValueError:
                     return False
             return False
-        elif key in ["FORCE_CACHE_REFRESH", "DEBUG_SCALING", "LOGGING_VERBOSE", "PORTRAIT_PHOTO_PAIRING"]:
+        elif key in self.BOOL_KEYS:
             return isinstance(value, bool)
         elif key == "album_name":
             return isinstance(value, str)
+        elif key in self.STRING_LIST_KEYS:
+            return isinstance(value, list) and all(isinstance(v, str) for v in value)
         elif key == "include_unanalyzed_recent_days":
-            return isinstance(value, int) and value >= 0
-        elif key == "max_photos_limit":
-            # 0 means no limit, so allow >= 0
-            return isinstance(value, int) and value >= 0
-        elif key in ["PHOTO_TIMER",
-                     "CACHE_SIZE_LIMIT_GB", "max_recent_photos", "fallback_photo_limit",
-                     "min_fallback_photos", "progress_log_interval", "download_batch_size",
-                     "cache_refresh_check_interval", "new_photo_check_interval"]:
-            return isinstance(value, int) and value > 0
+            return self._is_int(value) and value >= 0
+        elif key in self.POSITIVE_INT_KEYS:
+            return self._is_int(value) and value > 0
+        elif key == "VIDEO_MAX_TIMER":
+            return self._is_int(value) and 1 <= value <= 3600
+        elif key == "TRANSITION_DURATION":
+            return self._is_int(value) and 0 <= value <= 10000
         elif key == "OVERLAY_FONT_SIZE":
-            return isinstance(value, int) and 12 <= value <= 120
+            return self._is_int(value) and 12 <= value <= 120
+        elif key == "voice_confidence_threshold":
+            return self._is_number(value) and 0 <= value <= 1
+        elif key == "VIDEO_VOLUME":
+            return self._is_number(value) and 0 <= value <= 1
         elif key == "max_year_percentage":
-            return isinstance(value, (int, float)) and 0 < value <= 1
-        
+            return self._is_number(value) and 0 < value <= 1
+
         return True
-    
+
     def _create_default_config(self) -> None:
         """Create default configuration file."""
         try:

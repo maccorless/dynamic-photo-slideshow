@@ -122,60 +122,58 @@ class SlideshowController:
     # ========================================
     
     def advance_slideshow(self, trigger: TriggerType, direction: Direction = Direction.NEXT) -> bool:
-        """Advance the slideshow in the specified direction."""
+        """Advance the slideshow in the specified direction.
+
+        Input is blocked for the duration of the transition and is ALWAYS unblocked
+        again, whatever path the advance takes (early return, failure, exception).
+        """
         if not self.is_running:
             return False
-        
+
         # Block input during slide transition to prevent rapid navigation
         if hasattr(self, 'block_input'):
             self.block_input(f"slide navigation ({trigger.value}, {direction.value})")
-        
+
+        try:
+            return self._advance_slideshow_locked(trigger, direction)
+        finally:
+            if hasattr(self, 'unblock_input'):
+                self.unblock_input()
+
+    def _advance_slideshow_locked(self, trigger: TriggerType, direction: Direction) -> bool:
+        """Body of advance_slideshow; caller guarantees input is blocked/unblocked."""
         self.logger.debug(f"Advancing slideshow: {trigger.value} -> {direction.value}")
-        
-        # Check conditions for advancing
-        if not self.is_running:
-            return False
-        
+
         # NOTE: Timer cleanup is handled by _display_slide_with_timer() -> _cleanup_previous_slide_timers()
         # DO NOT call _stop_current_timer() here as it causes duplicate cleanup and orphaned threads
-        
+
         # Don't advance if paused (except for navigation keys/voice)
-        if (self.is_paused and 
-            trigger not in [TriggerType.KEY_NEXT, TriggerType.KEY_PREVIOUS, 
+        if (self.is_paused and
+            trigger not in [TriggerType.KEY_NEXT, TriggerType.KEY_PREVIOUS,
                            TriggerType.VOICE_NEXT, TriggerType.VOICE_PREVIOUS]):
             self.logger.debug(f"Slideshow paused, ignoring {trigger.value}")
             return False
-        
-        # Determine next slide (create new or get from history)
-        slide = self._determine_next_slide(direction)
-        if not slide:
-            self.logger.error("Failed to determine next slide")
-            return False
-        
-        # 3. Display slide with timer setup (single responsibility)
-        success = self._display_slide_with_timer(slide)
 
-        if not success:
-            # Auto-skip to next slide on failure (up to max_retries attempts)
-            max_retries = getattr(self, '_skip_retries', 0)
-            if max_retries < 3:
-                self._skip_retries = max_retries + 1
-                self.logger.warning(f"Slide failed to display, auto-skipping (attempt {self._skip_retries}/3)")
-                if hasattr(self, 'unblock_input'):
-                    self.unblock_input()
-                return self.advance_slideshow(trigger, Direction.NEXT)
-            else:
-                self.logger.error("Failed to display slide after 3 skip attempts")
-                self._skip_retries = 0
-        else:
-            self._skip_retries = 0
+        # Auto-skip failed slides (bounded). This loop is the ONLY place that skips
+        # forward after a display failure.
+        max_skips = 3
+        skips = 0
+        while True:
+            slide = self._determine_next_slide(direction)
+            if not slide:
+                self.logger.error("Failed to determine next slide")
+                return False
 
-        # Unblock input after slide transition completes
-        if hasattr(self, 'unblock_input'):
-            self.unblock_input()
+            if self._display_slide_with_timer(slide):
+                return True
 
-        return success
-    
+            if skips >= max_skips:
+                self.logger.error(f"Failed to display slide after {max_skips} skip attempts")
+                return False
+            skips += 1
+            self.logger.warning(f"Slide failed to display, auto-skipping (attempt {skips}/{max_skips})")
+            direction = Direction.NEXT
+
     # ========================================
     # SLIDE DETERMINATION - Single responsibility
     # ========================================
@@ -248,8 +246,20 @@ class SlideshowController:
             self.current_timer_manager.cancel_all_timers()
             self.current_timer_manager = None
     
+    FFPROBE_TIMEOUT_SECONDS = 3
+
     def _get_video_duration(self, video_path: str) -> float:
-        """Get video duration in seconds using ffprobe."""
+        """Get video duration in seconds using ffprobe (cached per path).
+
+        This runs while a slide is being built, i.e. on the display thread, so it is
+        bounded by a short timeout and each file is probed at most once. On any
+        failure the configured VIDEO_MAX_TIMER is used.
+        """
+        fallback = self.config.get('VIDEO_MAX_TIMER', 15)
+        cache = self.__dict__.setdefault('_video_duration_cache', {})
+        if video_path in cache:
+            return cache[video_path]
+
         try:
             import shutil
             ffprobe_bin = shutil.which('ffprobe') or '/opt/homebrew/bin/ffprobe'
@@ -257,22 +267,23 @@ class SlideshowController:
                 ffprobe_bin, '-v', 'quiet', '-print_format', 'json',
                 '-show_format', video_path
             ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    timeout=self.FFPROBE_TIMEOUT_SECONDS)
+
             if result.returncode == 0:
-                import json
                 data = json.loads(result.stdout)
                 duration = float(data['format']['duration'])
+                cache[video_path] = duration
                 self.logger.debug(f"Video duration for {os.path.basename(video_path)}: {duration}s")
                 return duration
-            else:
-                self.logger.warning(f"Could not get duration for {video_path}: {result.stderr}")
-                return self.config.get('VIDEO_MAX_TIMER', 15)  # Fallback to config
-                
+
+            self.logger.warning(f"Could not get duration for {video_path}: {result.stderr}")
         except Exception as e:
             self.logger.error(f"Error getting video duration for {video_path}: {e}")
-            return self.config.get('VIDEO_MAX_DURATION', 15)  # Fallback to config
-    
+
+        cache[video_path] = fallback  # don't re-probe (and re-stall) a file that failed
+        return fallback
+
     def _calculate_slideshow_timer(self, photo_data) -> int:
         """Calculate slideshow timer duration for current slide composition."""
         try:
@@ -488,10 +499,9 @@ class SlideshowController:
             
             # CRITICAL: If display failed (especially for videos), skip to next slide
             if not result:
-                self.logger.error(f"[DISPLAY] Failed to display {slide_type} slide - advancing to next")
-                # Schedule advancement to next slide immediately
-                if self.is_playing:
-                    self._schedule_advancement_on_main_thread()
+                # advance_slideshow() skips to the next slide; don't also schedule an advance
+                # here or one bad slide would be skipped twice.
+                self.logger.error(f"[DISPLAY] Failed to display {slide_type} slide")
                 return False
             
             # Add to history if it's a new slide (not from history navigation)
@@ -611,8 +621,18 @@ class SlideshowController:
         """Pause timer using new SlideTimerManager (replaces _pause_timer)."""
         if self.current_timer_manager:
             remaining_time = self.current_timer_manager.pause_timing()
+            if remaining_time is None:
+                # Manager was never started (slide created while paused) or was already
+                # paused. For photos, None makes resume start the slide's full timer.
+                # Videos have no photo timer: keep the long-standing behaviour of
+                # advancing when resumed (0 => expired).
+                is_video = bool(self.current_slide and self.current_slide.get('type') == 'video')
+                remaining_time = 0.0 if is_video else None
             self.paused_remaining_time = remaining_time
-            self.logger.debug(f"Timer paused with {remaining_time:.1f}s remaining")
+            if remaining_time is None:
+                self.logger.debug("Timer paused before it started; full timer will run on resume")
+            else:
+                self.logger.debug(f"Timer paused with {remaining_time:.1f}s remaining")
         else:
             self.logger.warning(f"No timer manager to pause")
             self.paused_remaining_time = 5.0  # Fallback
@@ -807,18 +827,27 @@ class SlideshowController:
     def _get_random_photo(self) -> tuple[Optional[Dict[str, Any]], Optional[int]]:
         """Generate a new random photo."""
         # Video test mode logic moved to _create_new_slide() to avoid photo flash
-        
+
+        # Use the photo chosen (and prefetched) while the previous slide was showing.
+        candidate = getattr(self, '_next_candidate', None)
+        self._next_candidate = None
+        if candidate:
+            cand_index, cand_uuid = candidate
+            cand_photo = self.photo_manager.get_photo_by_index(cand_index)
+            if cand_photo and cand_photo.get('uuid') == cand_uuid:
+                return cand_photo, cand_index
+
         attempts = 0
         while attempts < 10:
             photo_index = self.photo_manager.get_random_photo_index()
             candidate_photo = self.photo_manager.get_photo_by_index(photo_index)
-            
+
             if candidate_photo:
                 return candidate_photo, photo_index
             attempts += 1
-        
+
         return None, None
-    
+
     def _get_random_photo_only(self) -> tuple[Optional[Dict[str, Any]], Optional[int]]:
         """Generate a random photo (excluding videos)."""
         attempts = 0
@@ -994,27 +1023,25 @@ class SlideshowController:
         )
 
     def _find_pairing_partner(self, first_photo: Dict[str, Any], first_photo_index: int) -> (Optional[Dict[str, Any]], Optional[int]):
-        """Find a suitable partner for a portrait photo. Supports mixed photo/video pairing."""
-        first_media_type = first_photo.get('media_type', 'image')
-        
-        # Allow pairing for both images and videos
-        if first_media_type not in ['image', 'video']:
-            return None, None
-        
-        partner_photo = None
-        partner_index = None
+        """Find a portrait partner for a portrait photo.
 
-        # Try to find a partner (image or video) for 10 attempts
+        Only still images are ever paired. Videos always play standalone, so neither
+        the first photo nor the partner may be a video or live photo.
+        """
+        if first_photo.get('media_type', 'image') != 'image':
+            return None, None
+
+        # Try to find a partner image for 10 attempts
         for _ in range(10):
             partner_index = self.photo_manager.get_random_portrait_image_index()
-            if partner_index is not None and partner_index != first_photo_index:
-                partner_photo = self.photo_manager.get_photo_by_index(partner_index)
-                # Accept both image and video partners
-                if partner_photo and partner_photo.get('media_type') in ['image', 'video']:
-                    return partner_photo, partner_index
+            if partner_index is None or partner_index == first_photo_index:
+                continue
+            partner_photo = self.photo_manager.get_photo_by_index(partner_index)
+            if partner_photo and partner_photo.get('media_type') == 'image':
+                return partner_photo, partner_index
 
         return None, None
-    
+
     def _update_recent_photos(self, photos) -> None:
         """Update the list of recently displayed photos to avoid repetition."""
         if isinstance(photos, list):
@@ -1099,18 +1126,19 @@ class SlideshowController:
         return slide
     
     def _prefetch_upcoming_content(self) -> None:
-        """Prefetch iCloud content for upcoming slides to reduce display delay."""
+        """Choose the next random photo now and prefetch its iCloud content.
+
+        The chosen photo is remembered in _next_candidate and used by
+        _get_random_photo(), so the prefetch warms exactly what is shown next.
+        """
         try:
-            # Sample more candidates to improve odds of hitting needs_export photos
-            upcoming = []
-            for _ in range(15):
-                idx = self.photo_manager.get_random_photo_index()
-                if idx is not None:
-                    photo = self.photo_manager.get_photo_by_index(idx)
-                    if photo:
-                        upcoming.append(photo)
-            if upcoming:
-                self.photo_manager.prefetch_upcoming_content(upcoming, count=5)
+            if self.photo_manager.get_photo_count() == 0:
+                return
+            idx = self.photo_manager.get_random_photo_index()
+            photo = self.photo_manager.get_photo_by_index(idx)
+            if photo:
+                self._next_candidate = (idx, photo.get('uuid'))
+                self.photo_manager.prefetch_upcoming_content([photo], count=1)
         except Exception as e:
             self.logger.debug(f"Prefetch error (non-critical): {e}")
 
