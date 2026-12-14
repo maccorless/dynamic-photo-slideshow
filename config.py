@@ -40,6 +40,7 @@ class SlideshowConfig:
         "max_year_percentage": 0.3,
         "cache_refresh_check_interval": 3600,
         "new_photo_check_interval": 86400,
+        "include_unanalyzed_recent_days": 60,  # people filter also admits recent photos Photos hasn't face-scanned yet (0 = off)
         "NAV_HISTORY_SIZE": 100,
         "DEBUG_SCALING": False,
         "LOGGING_VERBOSE": False,
@@ -146,6 +147,8 @@ class SlideshowConfig:
             return isinstance(value, bool)
         elif key == "album_name":
             return isinstance(value, str)
+        elif key == "include_unanalyzed_recent_days":
+            return isinstance(value, int) and value >= 0
         elif key == "max_photos_limit":
             # 0 means no limit, so allow >= 0
             return isinstance(value, int) and value >= 0

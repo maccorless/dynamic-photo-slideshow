@@ -194,5 +194,31 @@ class DownloadMissingTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+class UnanalyzedRecentTests(unittest.TestCase):
+    def _p(self, uuid, days_ago, faces=(), persons=()):
+        from types import SimpleNamespace
+        return SimpleNamespace(uuid=uuid, face_info=list(faces), persons=list(persons),
+                               date=datetime.now(timezone.utc) - timedelta(days=days_ago))
+
+    def test_admits_recent_unanalyzed_only(self):
+        pm = make_pm([])
+        pm.config["include_unanalyzed_recent_days"] = 60
+        photos = [self._p("new", 5), self._p("old", 400), self._p("analyzed", 5, faces=[1]),
+                  self._p("named", 5, persons=["Alice"])]
+        self.assertEqual(pm._unanalyzed_recent_uuids(photos), {"new"})
+
+    def test_zero_disables(self):
+        pm = make_pm([])
+        pm.config["include_unanalyzed_recent_days"] = 0
+        self.assertEqual(pm._unanalyzed_recent_uuids([self._p("new", 1)]), set())
+
+    def test_naive_dates_and_bad_objects_do_not_raise(self):
+        pm = make_pm([])
+        pm.config["include_unanalyzed_recent_days"] = 60
+        from types import SimpleNamespace
+        naive = SimpleNamespace(uuid="n", face_info=[], persons=[], date=datetime.utcnow())
+        self.assertEqual(pm._unanalyzed_recent_uuids([naive, object()]), {"n"})
+
+
 if __name__ == "__main__":
     unittest.main()

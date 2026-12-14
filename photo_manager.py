@@ -11,7 +11,7 @@ import threading
 import time
 from typing import List, Dict, Any, Optional
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 try:
     import osxphotos
@@ -310,6 +310,28 @@ class PhotoManager:
         except Exception as e:
             raise PhotoLoadError(f"Unexpected error loading photos: {e}")
     
+    def _unanalyzed_recent_uuids(self, photos) -> set:
+        """UUIDs of recent photos Photos hasn't run face analysis on yet.
+
+        A people filter can't match these (no faces detected, so no person assigned), which
+        silently hides new photos until Photos catches up. Admit recent ones instead.
+        """
+        days = self.config.get('include_unanalyzed_recent_days', 60) or 0
+        if days <= 0:
+            return set()
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        out = set()
+        for p in photos:
+            try:
+                d = p.date
+                if d.tzinfo is None:
+                    d = d.replace(tzinfo=timezone.utc)
+                if d >= cutoff and not p.face_info and not p.persons:
+                    out.add(p.uuid)
+            except (AttributeError, TypeError, ValueError):
+                continue
+        return out
+
     def _load_photos_with_filters(self, log_search: bool = True) -> List[Dict[str, Any]]:
         """Load photos using configured filters (people, places, keywords).
 
@@ -351,6 +373,11 @@ class PhotoManager:
                         self.logger.debug(f"Found {len(person_photos)} photos with person '{person_name}'")
                     except (OSError, AttributeError, ValueError) as e:
                         self.logger.warning(f"Error searching for person '{person_name}': {e}")
+                unanalyzed = self._unanalyzed_recent_uuids(self.photos_db.photos())
+                if unanalyzed:
+                    self.logger.info(f"People filter: also admitting {len(unanalyzed - people_uuids)} recent "
+                                     f"photos not yet face-analyzed by Photos")
+                    people_uuids |= unanalyzed
                 self.logger.debug(f"People filter: {len(people_uuids)} unique photos")
 
             # Determine candidate set:
