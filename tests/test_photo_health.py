@@ -198,6 +198,92 @@ class TestRules(HealthBase):
         PhotoHealth(bad, clock=self.clock)
 
 
+class TestFixes(HealthBase):
+    def test_excluded_photo_earns_no_strikes(self):
+        self.quarantine()
+        for _ in range(5):
+            self.fail("a", gap=HOUR)
+            self.good()
+        st = self.h._states["a"]
+        self.assertEqual((st["status"], st["fail_streak"]), (STATUS_QUARANTINED, 0))
+
+    def test_failure_while_locked_changes_nothing(self):
+        self.quarantine()
+        self.clock.adv(8 * DAY)
+        self.good()
+        for _ in range(3):
+            self.fail()
+            self.good()
+        before = dict(self.h._states["a"])
+        self.assertEqual(self.fail(), STATUS_LOCKED)
+        self.assertEqual(self.h._states["a"], before)
+
+    def test_unlock_clears_streak_and_success_clears_locked(self):
+        self.good()
+        self.fail("a")
+        self.assertEqual(self.h._states["a"]["fail_streak"], 1)
+        self.quarantine("b")
+        self.h.unlock("b")
+        self.assertEqual(self.h._states["b"]["fail_streak"], 0)
+        self.clock.adv(8 * DAY)
+        self.good()
+        for _ in range(3):
+            self.fail("b")
+            self.good()
+        self.assertEqual(self.h._states["b"]["status"], STATUS_LOCKED)
+        self.h.note_success("b", "b.jpg")
+        self.assertEqual(self.h._states["b"]["status"], STATUS_OK)
+
+    def test_outage_rolls_back_provisional_strikes(self):
+        self.good()
+        self.fail("p0")
+        self.good()
+        self.fail("p0")      # p0 streak 1 committed by the success after it? no: success follows
+        self.good()
+        for i in range(10):
+            self.fail("p%d" % i)
+        for i in range(10):
+            st = self.h._states["p%d" % i]
+            self.assertEqual(st["status"], STATUS_OK)
+            self.assertEqual(st["fail_streak"], 2 if i == 0 else 0)
+        self.assertEqual(self.h.counts(), {"quarantined": 0, "locked": 0})
+
+    def test_outage_rollback_undoes_quarantine_transition(self):
+        self.good()
+        self.fail("p0")
+        self.good()
+        self.fail("p0")
+        self.good()
+        self.fail("p0")      # third strike -> quarantined, provisional
+        self.assertTrue(self.h.is_excluded("p0"))
+        self.fail("p1")
+        self.fail("p2")
+        self.fail("p3")      # outage detected: rolls back p0's strike
+        self.assertFalse(self.h.is_excluded("p0"))
+        self.assertEqual(self.h._states["p0"]["fail_streak"], 2)
+
+    def test_single_photo_library_three_in_a_row_quarantines(self):
+        self.good()
+        for _ in range(3):
+            self.fail("only")
+        self.assertTrue(self.h.is_excluded("only"))
+
+    def test_same_photo_repeats_do_not_trigger_outage(self):
+        self.good()
+        for _ in range(5):
+            self.fail("a", gap=301)
+        self.assertEqual(self.h._consec_failed, 1)
+        self.fail("b")
+        self.assertEqual(self.h._states["b"]["fail_streak"], 1)
+
+    def test_uncounted_failure_does_not_mutate(self):
+        self.good()
+        self.fail("a", gap=60)
+        before = dict(self.h._states["a"])
+        self.fail("a", reason="other", gap=10)   # within cooldown
+        self.assertEqual(self.h._states["a"], before)
+
+
 class TestPersistence(unittest.TestCase):
     def test_state_persists_across_instances(self):
         clock = Clock()

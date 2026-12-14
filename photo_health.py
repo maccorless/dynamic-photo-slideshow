@@ -29,7 +29,14 @@ class PhotoHealth:
         self.outage_attempts = outage_attempts
         self._clock = clock
         self._lock = threading.RLock()
-        self._consec_failed = 0     # failed slide attempts since the last success (any photo)
+        # Outage detection counts DISTINCT consecutive failing photos since the last success
+        # (re-attempts of the same photo do not bump it). Limitation: 4+ adjacent bad photos
+        # in a row are indistinguishable from an outage and are not struck.
+        self._consec_failed = 0
+        self._last_failed_uuid: Optional[str] = None
+        # Strikes taken during the current failure run are provisional: a success commits
+        # them, detecting an outage rolls them back. Entries: (uuid, pre-strike state copy).
+        self._provisional: List[Any] = []
         self.logger = logging.getLogger(__name__)
         self._states: Dict[str, Dict[str, Any]] = {}
         if log is not None:
@@ -51,6 +58,8 @@ class PhotoHealth:
         with self._lock:
             now = self._clock()
             self._consec_failed = 0
+            self._last_failed_uuid = None
+            self._provisional.clear()
             st = self._state(uuid, filename)
             st.update(status=STATUS_OK, fail_streak=0, episodes=0, quarantined_at=None,
                       show_count=(st["show_count"] or 0) + 1, last_shown=now)
@@ -64,15 +73,22 @@ class PhotoHealth:
                 st = self._states.get(uuid)
                 return st["status"] if st else STATUS_OK
             now = self._clock()
-            in_outage = self._consec_failed >= self.outage_attempts
-            self._consec_failed += 1
             st = self._state(uuid, filename)
+            if self._excluded(st, now):
+                return st["status"]
+            in_outage = self._consec_failed >= self.outage_attempts
+            if uuid != self._last_failed_uuid:
+                self._consec_failed += 1
+                self._last_failed_uuid = uuid
+            if in_outage:
+                self._rollback_provisional()
+                return st["status"]
+            last = st["last_strike_ts"]
+            if last is not None and now - last < self.strike_cooldown_s:
+                return st["status"]
+            self._provisional.append((uuid, dict(st)))
             st["total_fails"] = (st["total_fails"] or 0) + 1
             st["last_error"], st["last_reason"] = error, reason
-            last = st["last_strike_ts"]
-            cooled = last is None or now - last >= self.strike_cooldown_s
-            if in_outage or not cooled:
-                return st["status"]
             st["last_strike_ts"] = now
             st["fail_streak"] = (st["fail_streak"] or 0) + 1
             if st["fail_streak"] >= self.strikes:
@@ -85,6 +101,15 @@ class PhotoHealth:
                     st["episodes"] = 1
             self._save(st)
             return st["status"]
+
+    def _rollback_provisional(self) -> None:
+        for uuid, snap in reversed(self._provisional):
+            st = self._states.get(uuid)
+            if st is not None:
+                st.clear()
+                st.update(snap)
+                self._save(st)
+        self._provisional.clear()
 
     # ---- queries ---------------------------------------------------------------------------
     def is_excluded(self, uuid: Optional[str]) -> bool:
