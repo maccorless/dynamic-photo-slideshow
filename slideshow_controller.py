@@ -38,6 +38,7 @@ class Direction(Enum):
 
 from location_service import LocationService
 from path_config import PathConfig
+from photo_health import NEUTRAL_REASONS, mount_vanished
 from voice_command_service import VoiceCommandService
 
 
@@ -177,6 +178,7 @@ class SlideshowController:
             slide = self._determine_next_slide(direction)
             if not slide:
                 self.logger.error("Failed to determine next slide")
+                self._schedule_retry_advance()      # the retry was cleared above; keep one pending
                 return False
 
             if self._display_slide_with_timer(slide):
@@ -624,10 +626,12 @@ class SlideshowController:
             if not struck:
                 # Not a strike (outage, cooldown, neutral reason): log at most one row per
                 # reason per few minutes so an outage cannot flood the log.
+                if not hasattr(self, '_last_neutral_row'):
+                    self._last_neutral_row = {}
                 last = self._last_neutral_row.get(reason)
                 if last is not None and now - last < self.NEUTRAL_ROW_INTERVAL:
                     continue
-                if reason not in ('memory', 'transient', 'test', 'display_error'):
+                if reason not in NEUTRAL_REASONS:
                     continue            # an un-struck real failure is a retry of a known one
                 self._last_neutral_row[reason] = now
             if log is not None:
@@ -914,7 +918,8 @@ class SlideshowController:
                 # Skip immediately if file isn't on disk (iCloud-optimized / offline)
                 if not os.path.exists(video_path):
                     self.logger.warning(f"Video file not on disk, skipping: {os.path.basename(video_path)}")
-                    self._slide_failures = [(video, 'file_missing', f"not on disk: {os.path.basename(video_path)}")]
+                    reason = 'transient' if mount_vanished(video_path) else 'file_missing'
+                    self._slide_failures = [(video, reason, f"not on disk: {os.path.basename(video_path)}")]
                     return False
 
                 video_index = slide.get('photo_indices', [0])[0]
@@ -938,7 +943,7 @@ class SlideshowController:
                 else:
                     self.logger.error(f"Failed to display video: {video_path}")
                     self._slide_failures = (list(getattr(self.display_manager, 'last_display_failures', []) or [])
-                                            or [(video, 'load_failed', 'display_video returned False')])
+                                            or [(video, 'video_failed', 'display_video returned False')])
                     return False
             else:
                 self.logger.error("Video path not found in slide")
@@ -1663,7 +1668,9 @@ class SlideshowController:
         elif not want_sleep and self.is_asleep and not self._manual_sleep:
             self.exit_sleep()
 
-        if (self.config.get('STALL_RECOVERY_ENABLED', True) and self.is_running and self.is_playing
+        # While a retry is pending (a run of bad slides) the backoff owns recovery.
+        if (self.config.get('STALL_RECOVERY_ENABLED', True) and self._retry_advance_at is None
+                and self.is_running and self.is_playing
                 and not self.is_paused and not self.is_asleep):
             expected = 10.0
             if self.current_slide:
@@ -1713,10 +1720,10 @@ class SlideshowController:
             counts = self.photo_manager.photo_health.counts()
             log = getattr(self.photo_manager, 'played_log', None)
             return {"quarantined": counts["quarantined"], "locked": counts["locked"],
-                    "played_log_ok": bool(log.ok) if log is not None else False,
+                    "played_log_ok": bool(log.ok) if log is not None else None,
                     "plays_dropped": int(log.dropped) if log is not None else 0}
         except Exception:
-            return {"quarantined": 0, "locked": 0, "played_log_ok": False, "plays_dropped": 0}
+            return {"quarantined": 0, "locked": 0, "played_log_ok": None, "plays_dropped": 0}
 
     # ---- status for the remote page / health file -------------------------------------------
     def get_status(self) -> Dict[str, Any]:

@@ -6,6 +6,7 @@ is on probation (allowed again, still marked quarantined). A success clears it; 
 PlayedLog (best effort; log errors never propagate).
 """
 import logging
+import os
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -16,6 +17,16 @@ STATUS_OK, STATUS_QUARANTINED, STATUS_LOCKED = "ok", "quarantined", "locked"
 DAY = 86400.0
 # Reasons that say nothing about the photo itself: never a strike, never part of an outage run.
 NEUTRAL_REASONS = frozenset({"memory", "shutdown", "transient", "test", "display_error"})
+
+
+def mount_vanished(path: Optional[str]) -> bool:
+    """True if path lives under a /Volumes mount point that is no longer there."""
+    if not path:
+        return False
+    parts = os.path.abspath(path).split(os.sep)
+    if len(parts) > 3 and parts[1] == 'Volumes':
+        return not os.path.isdir(os.sep.join(parts[:3]))
+    return False
 
 
 class PhotoHealth:
@@ -123,6 +134,11 @@ class PhotoHealth:
         with self._lock:
             st = self._states.get(uuid) if uuid else None
             return int((st or {}).get("total_fails") or 0)
+
+    def quarantined_at(self, uuid: Optional[str]):
+        with self._lock:
+            st = self._states.get(uuid) if uuid else None
+            return (st or {}).get("quarantined_at")
 
     def due_for_retry(self) -> List[str]:
         """Quarantined photos whose retry time has passed (on probation)."""

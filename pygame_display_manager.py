@@ -34,6 +34,7 @@ FFMPEGReader._get_command = _patched_get_command
 
 from slideshow_exceptions import VideoProcessingError, DisplayError
 from settings_manager import SettingsManager
+from photo_health import mount_vanished
 from settings_window import SettingsWindow
 
 # Enable HEIC support
@@ -190,12 +191,7 @@ class PygameDisplayManager:
     @staticmethod
     def _mount_vanished(path: Optional[str]) -> bool:
         """True if path lives under a /Volumes mount point that is no longer there."""
-        if not path:
-            return False
-        parts = os.path.abspath(path).split(os.sep)
-        if len(parts) > 3 and parts[1] == 'Volumes':
-            return not os.path.isdir(os.sep.join(parts[:3]))
-        return False
+        return mount_vanished(path)
 
     def _record_failure(self, photo_data, reason: str, text: str) -> None:
         self.last_display_failures.append((photo_data, reason, text))

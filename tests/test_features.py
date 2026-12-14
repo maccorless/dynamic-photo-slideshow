@@ -225,6 +225,16 @@ class HealthTests(unittest.TestCase):
         self.assertEqual([f for f in os.listdir(path.parent) if f.endswith(".tmp")], [])
 
 
+_OPEN_PMS = []
+
+
+def tearDownModule():
+    for pm in _OPEN_PMS:
+        log = getattr(pm, "played_log", None)
+        if log is not None:
+            log.close()
+
+
 def bare_controller(**cfg):
     c = object.__new__(SlideshowController)
     c.logger = logging.getLogger("test")
@@ -236,6 +246,7 @@ def bare_controller(**cfg):
     c.display_manager = MagicMock()
     c.photo_manager = make_pm(5)
     c._init_services(tmp_paths())
+    _OPEN_PMS.append(c.photo_manager)
 
     def toggle():
         c.is_playing = not c.is_playing

@@ -57,6 +57,7 @@ class PhotoManager:
         self.played_log = None
         self.photo_health = PhotoHealth(None)
         self._last_reinstate = float('-inf')
+        self._reinstated: Dict[str, Any] = {}
 
         # No-repeat shuffle: a shuffled "bag" of cache indices, refilled when empty.
         self._bag: List[int] = []
@@ -682,6 +683,8 @@ class PhotoManager:
 
     def attach_health(self, path_config=None, config=None) -> None:
         """Build the real PlayedLog + PhotoHealth. Called once by the controller at startup."""
+        if self.played_log is not None:
+            return                      # already attached: never leak a second writer thread
         path_config = path_config or self.path_config
         config = config if config is not None else self.config
         enabled = bool(config.get('PLAYED_LOG_ENABLED', True))
@@ -700,7 +703,12 @@ class PhotoManager:
         if now - self._last_reinstate < min_interval:
             return 0
         self._last_reinstate = now
-        due = set(self.photo_health.due_for_retry())
+        due = self.photo_health.due_for_retry()
+        # Reinsert once per probation: remember (uuid, quarantined_at); a new episode or a
+        # success/unlock changes or drops the key, allowing a fresh reinstatement.
+        keys = {u: self.photo_health.quarantined_at(u) for u in due}
+        self._reinstated = {u: q for u, q in self._reinstated.items() if keys.get(u) == q}
+        due = {u for u in due if self._reinstated.get(u) != keys[u]}
         if not due:
             return 0
         cache = self.photos_cache or []
@@ -711,6 +719,8 @@ class PhotoManager:
             if photo.get('uuid') in due and i not in in_bag:
                 self._bag.insert(random.randint(0, len(self._bag)), i)
                 n += 1
+        for u in due:
+            self._reinstated[u] = keys[u]
         return n
 
     def _refresh_bag(self, cache: List[Dict[str, Any]]) -> None:

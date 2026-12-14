@@ -447,6 +447,86 @@ class ControllerHealthIntegrationTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_vanished_mount_video_is_transient_never_quarantined(self):
+        vid = {"uuid": "vol.mov", "filename": "vol.mov", "path": "/Volumes/NoSuchDrive_xyz/vol.mov",
+               "media_type": "video", "orientation": "landscape", "needs_export": False}
+        self.build([self.good(0), vid])
+        slide = {"type": "video", "photos": [vid], "photo_indices": [1], "location_string": "",
+                 "slide_timer": 5, "slide_id": 99}
+        for _ in range(10):
+            self.c._slide_failures = []
+            self.assertFalse(self.c._display_video_content(slide))
+            self.assertEqual(self.c._slide_failures[0][1], "transient")
+            self.c._record_outcome(slide, False)
+            self.advance()                      # interleave successes
+        self.assertEqual(self.pm.photo_health.total_fails("vol.mov"), 0)
+        self.assertFalse(self.pm.photo_health.is_excluded("vol.mov"))
+        self.assertEqual(self.rows("uuid='vol.mov' AND outcome='file_missing'"), [])
+
+    def test_video_fallback_reason_is_video_failed(self):
+        self.build([self.good(0)])
+        vid = {"uuid": "v.mov", "filename": "v.mov", "path": str(self.dir / "exists.mov"),
+               "media_type": "video", "needs_export": False}
+        Path(vid["path"]).write_bytes(b"x")
+        slide = {"type": "video", "photos": [vid], "photo_indices": [0], "location_string": "",
+                 "slide_timer": 5, "slide_id": 98}
+        self.display.last_display_failures = []
+        with mock.patch.object(self.display, "display_video", return_value=False):
+            self.assertFalse(self.c._display_video_content(slide))
+        self.assertEqual(self.c._slide_failures[0][1], "video_failed")
+
+    def test_no_slide_determined_keeps_a_retry_pending(self):
+        self.build([self.good(0)])
+        with mock.patch.object(self.c, "_determine_next_slide", return_value=None):
+            self.assertFalse(self.c.advance_slideshow(TriggerType.TIMER))
+        self.assertIsNotNone(self.c._retry_advance_at)
+
+    def test_stall_recovery_waits_for_pending_retry(self):
+        self.build([self.good(0)])
+        self.c._retry_advance_at = time.monotonic() + 100
+        with mock.patch.object(self.c.health, "stalled", return_value=True), \
+                mock.patch.object(self.c, "advance_slideshow") as adv:
+            self.c.periodic_maintenance(force=True)
+        adv.assert_not_called()
+        self.c._retry_advance_at = None
+        with mock.patch.object(self.c.health, "stalled", return_value=True), \
+                mock.patch.object(self.c, "advance_slideshow") as adv:
+            self.c.periodic_maintenance(force=True)
+        adv.assert_called_once()
+
+    def test_attach_health_is_idempotent(self):
+        self.build([self.good(0)])
+        log = self.pm.played_log
+        before = len([t for t in threading.enumerate() if t.name == "PlayedLogWriter"])
+        self.pm.attach_health(self.paths, self.cfg)
+        self.assertIs(self.pm.played_log, log)
+        self.assertEqual(len([t for t in threading.enumerate() if t.name == "PlayedLogWriter"]), before)
+
+    def test_neutral_reasons_shared_and_lazy_row_state(self):
+        self.build([self.good(0)])
+        del self.c.__dict__["_last_neutral_row"]
+        slide = {"type": "landscape", "photos": [self.pm.photos_cache[0]]}
+        self.c._slide_failures = [(self.pm.photos_cache[0], "shutdown", "bye")]
+        self.c._record_outcome(slide, False)
+        self.assertEqual(len(self.rows("outcome='shutdown'")), 1)
+
+    def test_reinstate_due_inserts_once_per_probation(self):
+        self.build([self.good(i) for i in range(4)])
+        self.quarantine("good1.jpg")
+        self.now[0] += 8 * DAYS
+        self.pm.get_random_photo_index()
+        self.pm._bag = [i for i in self.pm._bag if i != 1]
+        self.assertEqual(self.pm.reinstate_due(min_interval=0), 1)
+        self.pm._bag = [i for i in self.pm._bag if i != 1]      # shown and consumed
+        self.assertEqual(self.pm.reinstate_due(min_interval=0), 0)   # same probation: no repeat
+        self.assertNotIn(1, self.pm._bag)
+        self.pm.photo_health._states["good1.jpg"]["quarantined_at"] += 1   # new episode
+        self.assertEqual(self.pm.reinstate_due(min_interval=0), 1)
+
+    def test_played_log_ok_is_none_when_disabled(self):
+        self.build([self.good(0)], PLAYED_LOG_ENABLED=False)
+        self.assertIsNone(self.c._health_state()["played_log_ok"])
+
     # ---- exclusion ---------------------------------------------------------------------
     def quarantine(self, uuid):
         for _ in range(3):
@@ -480,9 +560,9 @@ class ControllerHealthIntegrationTests(unittest.TestCase):
         today = datetime.now()
         photos = []
         for i in range(2):
-            ph = make_photo(self.dir if hasattr(self, "dir") else Path(tempfile.mkdtemp()), f"o{i}.jpg")
-            photos.append(ph)
+            photos.append(self.good(i))
         self.build(photos)
+        self.pm.photos_cache = [dict(p, uuid=f"o{i}.jpg") for i, p in enumerate(self.pm.photos_cache)]
         for ph in self.pm.photos_cache:
             ph["date_taken"] = today.replace(year=today.year - 2)
         self.quarantine("o0.jpg")
@@ -499,8 +579,9 @@ class ControllerHealthIntegrationTests(unittest.TestCase):
             self.c._next_candidate = (0, "good0.jpg")
 
     def test_filtered_video_respects_exclusion(self):
-        vids = [dict(make_photo(Path(tempfile.mkdtemp()), f"v{i}.jpg"), media_type="video") for i in range(2)]
-        self.build(vids)
+        self.build([self.good(0), self.good(1)])
+        self.pm.photos_cache = [dict(p, uuid=f"v{i}.jpg", media_type="video")
+                                for i, p in enumerate(self.pm.photos_cache)]
         self.quarantine("v0.jpg")
         for _ in range(20):
             self.assertEqual(self.c._get_filtered_video()["uuid"], "v1.jpg")

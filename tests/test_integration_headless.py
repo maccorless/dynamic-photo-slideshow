@@ -78,6 +78,9 @@ class HeadlessSlideshowTests(unittest.TestCase):
             self.c.is_running = False
             if self.c.current_timer_manager:
                 self.c.current_timer_manager.cancel_all_timers(wait_for_threads=False)
+            log = getattr(self.pm, "played_log", None)
+            if log is not None:
+                log.close()
             pygame.quit()
         finally:
             pass
