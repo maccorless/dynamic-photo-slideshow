@@ -182,7 +182,7 @@ pip install --upgrade pip
 echo ""
 echo "📦 Installing Python dependencies..."
 if [ -f "requirements.txt" ]; then
-    pip install -r requirements.txt
+    "$(dirname "$0")/scripts/install_deps.sh" "$VIRTUAL_ENV"
     echo "   ✅ Dependencies installed"
 else
     echo "   ⚠️  Warning: requirements.txt not found"

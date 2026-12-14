@@ -84,7 +84,7 @@ if [ -f "venv/bin/activate" ]; then
     echo "📦 Updating Python dependencies..."
     if [ -f "requirements.txt" ]; then
         pip install --upgrade pip
-        pip install -r requirements.txt
+        "$(dirname "$0")/scripts/install_deps.sh" "$VIRTUAL_ENV"
         echo "   ✅ Dependencies updated"
     else
         echo "   ⚠️  Warning: requirements.txt not found"

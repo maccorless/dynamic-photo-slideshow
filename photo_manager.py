@@ -683,14 +683,25 @@ class PhotoManager:
         path = getattr(item, 'path', None)
         return bool(getattr(item, 'ismissing', False)) or not path or not os.path.exists(path)
 
+    @staticmethod
+    def _export_with_download(photo, dest: str, timeout: int = 120) -> bool:
+        """Export via PhotoKit, which makes Photos download the original from iCloud."""
+        opts = osxphotos.ExportOptions(download_missing=True, use_photokit=True, overwrite=True,
+                                       timeout=timeout)
+        results = osxphotos.PhotoExporter(photo).export(dest, options=opts)
+        return bool(results.exported) and not results.error
+
     def _download_missing_originals(self, scratch) -> int:
         """Ask Photos (via PhotoKit) to download every matching original not on disk.
 
         Returns the number successfully downloaded. Never raises.
         """
         try:
+            # Only iCloud assets in the personal library can be fetched. Shared-album items
+            # and items never uploaded to iCloud can't, and each attempt would just time out.
             candidates = [p for p in scratch._get_filtered_photos_including_missing()
-                          if not getattr(p, 'hidden', False) and self._is_unavailable(p)]
+                          if not getattr(p, 'hidden', False) and self._is_unavailable(p)
+                          and getattr(p, 'iscloudasset', False) and not getattr(p, 'shared', False)]
         except Exception as e:
             self.logger.error(f"Could not list missing originals: {e}")
             return 0
@@ -698,12 +709,20 @@ class PhotoManager:
             return 0
         self.logger.info(f"Downloading {len(candidates)} missing originals from iCloud")
         done = 0
+        failures_in_a_row = 0
         for n, photo in enumerate(candidates, 1):
+            if failures_in_a_row >= 5:
+                self.logger.warning("Stopping downloads after 5 consecutive failures (Photos not responding?)")
+                break
             try:
                 with tempfile.TemporaryDirectory() as tmp:
-                    if photo.export(tmp, download_missing=True, use_photokit=True, overwrite=True):
+                    if self._export_with_download(photo, tmp):
                         done += 1
+                        failures_in_a_row = 0
+                    else:
+                        failures_in_a_row += 1
             except Exception as e:
+                failures_in_a_row += 1
                 self.logger.warning(f"Download failed for {getattr(photo, 'uuid', '?')}: {e}")
             if n % 25 == 0:
                 self.logger.info(f"Download progress: {n}/{len(candidates)} ({done} ok)")

@@ -120,31 +120,29 @@ class DailyRefreshTests(unittest.TestCase):
 class FakeInfo:
     def __init__(self, uuid, ok=True, boom=False):
         self.uuid, self.path, self.ismissing, self.hidden = uuid, None, True, False
+        self.iscloudasset, self.shared = True, False
         self.ok, self.boom, self.calls = ok, boom, []
 
-    def export(self, dest, **kw):
-        self.calls.append(kw)
-        if self.boom:
-            raise RuntimeError("photokit denied")
-        return [dest + "/x"] if self.ok else []
+    pass
 
 
 class DownloadMissingTests(unittest.TestCase):
     def test_downloads_missing_with_photokit_then_requeries(self):
         pm = make_pm([photo("a")])
         info = FakeInfo("v1")
+        pm._export_with_download = lambda p, d: info.calls.append(p.uuid) or True
         first = FakeScratch([photo("a")]); first.raw = [info]
         second = FakeScratch([photo("a"), photo("v1")])
         scratches = iter([first, second])
         pm._make_scratch_manager = lambda: next(scratches)
         self.assertEqual(pm.refresh_new_photos(), 1)
-        self.assertTrue(info.calls[0]["download_missing"])
-        self.assertTrue(info.calls[0]["use_photokit"])
+        self.assertEqual(info.calls, ["v1"])
         self.assertIn("v1", [p["uuid"] for p in pm.photos_cache])
 
     def test_unavailable_entry_replaced_in_place(self):
         pm = make_pm([{"uuid": "a", "needs_export": True, "path": ""}, photo("b")])
         info = FakeInfo("a")
+        pm._export_with_download = lambda p, d: True
         first = FakeScratch([]); first.raw = [info]
         good = {"uuid": "a", "path": __file__}
         second = FakeScratch([good])
@@ -156,9 +154,35 @@ class DownloadMissingTests(unittest.TestCase):
 
     def test_download_failure_does_not_break_refresh(self):
         pm = make_pm([photo("a")])
+        def boom(p, d):
+            raise RuntimeError("photokit denied")
+        pm._export_with_download = boom
         first = FakeScratch([photo("a"), photo("n")]); first.raw = [FakeInfo("x", boom=True)]
         pm._make_scratch_manager = lambda: first
         self.assertEqual(pm.refresh_new_photos(), 1)
+
+    def test_shared_and_non_cloud_items_are_not_attempted(self):
+        pm = make_pm([photo("a")])
+        shared, local_only, ok = FakeInfo("s"), FakeInfo("l"), FakeInfo("g")
+        shared.shared = True
+        local_only.iscloudasset = False
+        tried = []
+        pm._export_with_download = lambda p, d: tried.append(p.uuid) or True
+        first = FakeScratch([photo("a")]); first.raw = [shared, local_only, ok]
+        second = FakeScratch([photo("a")])
+        scratches = iter([first, second])
+        pm._make_scratch_manager = lambda: next(scratches)
+        pm.refresh_new_photos()
+        self.assertEqual(tried, ["g"])
+
+    def test_gives_up_after_five_consecutive_failures(self):
+        pm = make_pm([photo("a")])
+        tried = []
+        pm._export_with_download = lambda p, d: tried.append(p.uuid) and False
+        first = FakeScratch([photo("a")]); first.raw = [FakeInfo(f"u{i}") for i in range(20)]
+        pm._make_scratch_manager = lambda: first
+        pm.refresh_new_photos()
+        self.assertEqual(len(tried), 5)
 
     def test_nothing_missing_skips_second_query(self):
         pm = make_pm([photo("a")])

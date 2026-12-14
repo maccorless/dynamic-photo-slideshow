@@ -31,7 +31,7 @@ PYTHON=$(find_working_venv) && {
         rm -rf "$SCRIPT_DIR/venv"
         python3 -m venv "$SCRIPT_DIR/venv"
     }
-    "$SCRIPT_DIR/venv/bin/pip" install -r "$SCRIPT_DIR/requirements.txt" --quiet
+    "$SCRIPT_DIR/scripts/install_deps.sh" "$SCRIPT_DIR/venv" >/dev/null
     PYTHON="$SCRIPT_DIR/venv/bin/python3"
     echo "✅ Virtual environment rebuilt at $SCRIPT_DIR/venv"
 }

@@ -1,14 +1,21 @@
-osxphotos>=0.69.0
-Pillow>=10.0.0,<12.0.0
-requests>=2.31.0
-pillow-heif>=0.13.0
-SpeechRecognition>=3.14.0
-# Video processing dependencies for v3.0
-# Removed: opencv-python-headless (bundles duplicate libSDL2 on macOS, conflicts with pygame-ce
-#   and causes video distortion. pyvidplayer2 falls back to ffmpeg, video_manager uses moviepy.)
-moviepy>=2.0.0
-imageio>=2.31.0  # Transitive dep of moviepy - pinned explicitly to prevent version drift
-# Pygame display dependencies
-pygame-ce>=2.5.5  # Community Edition - drop-in replacement for pygame with DIRECTION_LTR support
-pyvidplayer2>=0.9.18
-pygame-gui>=0.6.9
+# Install with scripts/install_deps.sh (it swaps opencv-python for the SDL-free headless build).
+# Photos library access
+osxphotos>=0.78.3
+requests>=2.34.0
+# Pillow is capped below 12 by moviepy 2.2.1; pillow-heif 1.9+ needs Pillow 12+, so stay on 1.8.x
+Pillow>=11.3.0,<12.0.0
+pillow-heif>=1.8.1,<1.9.0
+# Voice commands (PyAudio needs: brew install portaudio)
+SpeechRecognition>=3.18.0
+PyAudio>=0.2.14
+# Video processing
+moviepy>=2.2.1
+imageio>=2.37.0
+# opencv-python-headless 4.12.x is the newest build without a bundled libSDL2 (4.13+ bundles one,
+# which conflicts with pygame-ce). 4.12 requires numpy<2.3.
+opencv-python-headless==4.12.0.88
+numpy>=2.2.6,<2.3
+# Display
+pygame-ce>=2.5.8
+pyvidplayer2>=0.9.37
+pygame-gui>=0.6.14
