@@ -19,10 +19,14 @@ except ImportError:
     logging.warning("OpenCV not available - video processing will be limited")
 
 try:
-    from moviepy.editor import VideoFileClip
+    from moviepy import VideoFileClip  # moviepy 2.x (editor module removed)
     MOVIEPY_AVAILABLE = True
 except ImportError:
-    MOVIEPY_AVAILABLE = False
+    try:
+        from moviepy.editor import VideoFileClip  # moviepy 1.x fallback
+        MOVIEPY_AVAILABLE = True
+    except ImportError:
+        MOVIEPY_AVAILABLE = False
 
 from slideshow_exceptions import (
     VideoProcessingError,
@@ -191,8 +195,8 @@ class VideoManager:
                 return {
                     'duration': clip.duration,
                     'fps': clip.fps,
-                    'width': clip.w,
-                    'height': clip.h,
+                    'width': clip.size[0],
+                    'height': clip.size[1],
                     'has_audio': clip.audio is not None,
                     'is_valid': True
                 }

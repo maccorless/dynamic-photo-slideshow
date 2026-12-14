@@ -254,7 +254,28 @@ class SettingsWindow:
 
             y_offset += row_height
 
+        if group_name == "display":
+            self._add_cache_info_label(tab_container, y_offset + 10)
         self.logger.info(f"{tab_label} tab created with {len(group_data['settings'])} settings")
+
+    def _add_cache_info_label(self, parent, y: int) -> None:
+        """Read-only line: newest locally-available photo (by taken date) and last library check."""
+        try:
+            pm = getattr(self.controller, 'photo_manager', None)
+            if pm is None:
+                return
+            newest = pm.get_newest_photo_date()
+            newest_txt = newest.strftime("%b %d, %Y").replace(" 0", " ") if newest else "unknown"
+            checked = pm.get_last_refresh_check()
+            checked_txt = checked.strftime("%b %d, %Y %I:%M %p") if checked else "at startup"
+            pygame_gui.elements.UILabel(
+                relative_rect=pygame.Rect(20, y, self.window_width - 80, 30),
+                text=f"Newest photo taken: {newest_txt}   (library checked daily; last check: {checked_txt})",
+                manager=self.manager,
+                container=parent
+            )
+        except Exception as e:
+            self.logger.debug(f"Could not add cache info label: {e}")
     
     def _save_pending_changes(self) -> None:
         """Save any pending changes from text entry fields before closing."""
@@ -290,6 +311,9 @@ class SettingsWindow:
                     success = self.settings_manager.set_setting(group, setting, new_value)
                     if success:
                         self._apply_live_setting(group, setting, new_value)
+                    else:
+                        self.logger.warning(
+                            f"Value {new_value} rejected for {group}.{setting}; keeping previous value {old_value}")
             except (ValueError, AttributeError) as e:
                 self.logger.debug(f"Skipping widget {widget_key}: {e}")
     
@@ -438,10 +462,16 @@ class SettingsWindow:
                 # Apply live if controller is available and setting doesn't require restart
                 self._apply_live_setting(group, setting, new_value)
             else:
-                # Validation failed, restore previous value
+                # Validation failed, restore previous value and warn with valid range
                 old_value = self.settings_manager.get_setting(group, setting)
                 text_entry.set_text(str(old_value))
-                self.logger.warning(f"Invalid value for {group}.{setting}, restored to {old_value}")
+                schema = self.settings_manager.get_schema()
+                s = schema["schema"].get(group, {}).get("settings", {}).get(setting, {})
+                lo, hi = s.get("min", "?"), s.get("max", "?")
+                self.logger.warning(
+                    f"Value {new_value} out of range for {setting} (valid: {lo}–{hi}); "
+                    f"restored to {old_value}"
+                )
         except ValueError:
             # Not a valid integer, restore previous value
             old_value = self.settings_manager.get_setting(group, setting)

@@ -54,6 +54,7 @@ class PygameDisplayManager:
         self.screen_height = 0
         self.running = False
         self.pending_callbacks = []
+        pygame.init()
         info = pygame.display.Info()
         self.screen_width = info.current_w
         self.screen_height = info.current_h
@@ -555,24 +556,10 @@ class PygameDisplayManager:
                 video.set_volume(volume)
             except FileNotFoundError:
                 self.logger.error(f"[VIDEO-LOAD-ERROR] Video file not found: {video_path}")
-                self._display_video_error_message(f"Video not found: {os.path.basename(video_path)}")
-                return False
+                return False  # Controller advances immediately via _schedule_advancement_on_main_thread
             except Exception as e:
-                # Log detailed error information
-                self.logger.error(f"[VIDEO-LOAD-ERROR] Failed to load video: {os.path.basename(video_path)}")
-                self.logger.error(f"[VIDEO-LOAD-ERROR] Video path: {video_path}")
-                self.logger.error(f"[VIDEO-LOAD-ERROR] Error type: {type(e).__name__}")
-                self.logger.error(f"[VIDEO-LOAD-ERROR] Error message: {str(e)}")
-                
-                # Show visual error to user
-                error_msg = f"Cannot play video: {os.path.basename(video_path)}"
-                if "codec" in str(e).lower():
-                    error_msg += " (unsupported codec)"
-                elif "format" in str(e).lower():
-                    error_msg += " (unsupported format)"
-                
-                self._display_video_error_message(error_msg)
-                return False
+                self.logger.error(f"[VIDEO-LOAD-ERROR] Failed to load video: {os.path.basename(video_path)} ({type(e).__name__}: {e})")
+                return False  # Controller advances immediately via _schedule_advancement_on_main_thread
             
             # Store video metadata for overlay positioning
             if video_metadata:
@@ -810,83 +797,47 @@ class PygameDisplayManager:
         y = (self.screen_height - new_h) // 2
         return (x, y)
     
-    def _add_photo_overlays(self, photo_data: Dict[str, Any], location_string: Optional[str], 
+    def _add_photo_overlays(self, photo_data: Dict[str, Any], location_string: Optional[str],
                            x: int, y: int, width: int, height: int) -> None:
-        """Add date and location overlays to the displayed image (v2.0 compliant)."""
+        """Add date and location overlays to the displayed image.
+
+        Layout:
+          - Location: top of photo, horizontally centered
+          - Date:     bottom-right of photo, right-aligned to photo edge
+        """
         try:
-            overlay_texts = []
-            
-            # Format date if available and enabled (EXACT v2.0 logic)
-            if self.config.get('show_date_overlay', True) and photo_data.get('date_taken'):
-                date_str = photo_data['date_taken'].strftime('%d-%b-%y')
-                overlay_texts.append(date_str)
-            
-            # Add location if available and enabled
-            if self.config.get('show_location_overlay', True) and location_string:
-                overlay_texts.append(location_string)
-            
-            if not overlay_texts:
-                return
-            
-            # Combine texts (EXACT v2.0 logic)
-            overlay_text = ' \u2022 '.join(overlay_texts)
-
-            # Calculate overlay position based on config (v2.0 style)
-            placement = self.config.get('OVERLAY_PLACEMENT', 'TOP')
-            alignment = self.config.get('OVERLAY_ALIGNMENT', 'CENTER')
-
-            # Font size from config (default 36px to match v2.0)
-            font_size = self.config.get('OVERLAY_FONT_SIZE', 36)
+            font_size = self.config.get('OVERLAY_FONT_SIZE', 72)
+            padding = 10
+            margin = 20
+            line_spacing = 4
             overlay_font = self._get_font(font_size)
 
-            # Wrap text into lines that fit within image width
-            available_width = width - 40  # 20px padding each side, matching v2.0
-            lines = self._wrap_overlay_text(overlay_text, overlay_font, available_width)
+            def _draw_label(text: str, align: str, vert: str) -> None:
+                """Render a (wrapped) white-backed label at the requested edge."""
+                lines = self._wrap_overlay_text(text, overlay_font, width - 2 * (margin + padding))
+                surfs = [overlay_font.render(line, True, (0, 0, 0)) for line in lines]
+                if not surfs:
+                    return
+                lh = surfs[0].get_height()
+                bw = max(sf.get_width() for sf in surfs) + 2 * padding
+                bh = len(surfs) * lh + (len(surfs) - 1) * line_spacing + 2 * padding
 
-            # Render each line
-            line_surfaces = []
-            max_line_width = 0
-            for line in lines:
-                surface = overlay_font.render(line, True, (0, 0, 0))  # Black text
-                line_surfaces.append(surface)
-                max_line_width = max(max_line_width, surface.get_width())
+                by = y + margin if vert == 'top' else y + height - bh - margin
+                bx = x + (width - bw) // 2 if align == 'center' else x + width - bw - margin
 
-            if not line_surfaces:
-                return
+                pygame.draw.rect(self.screen, (255, 255, 255), (bx, by, bw, bh))
+                cy = by + padding
+                for sf in surfs:
+                    self.screen.blit(sf, (bx + (bw - sf.get_width()) // 2, cy))
+                    cy += lh + line_spacing
 
-            line_height = line_surfaces[0].get_height()
-            line_spacing = 4  # Pixels between wrapped lines
-            padding = 8  # Same as v2.0
+            if self.config.get('show_location_overlay', True) and location_string:
+                _draw_label(location_string, align='center', vert='top')
 
-            # Calculate background dimensions
-            bg_width = max_line_width + 2 * padding
-            total_text_height = (len(line_surfaces) * line_height +
-                                (len(line_surfaces) - 1) * line_spacing)
-            bg_height = total_text_height + 2 * padding
+            if self.config.get('show_date_overlay', True) and photo_data.get('date_taken'):
+                date_str = photo_data['date_taken'].strftime('%d-%b-%y')
+                _draw_label(date_str, align='right', vert='bottom')
 
-            # Determine background position based on overlay type and alignment (matching v2.0 exactly)
-            if placement == 'TOP':
-                bg_y = y + 20
-            else:  # BOTTOM
-                bg_y = y + height - bg_height - 20
-
-            if alignment == 'LEFT':
-                bg_x = x + 20
-            elif alignment == 'RIGHT':
-                bg_x = x + width - bg_width - 20
-            else:  # CENTER
-                bg_x = x + (width - bg_width) // 2
-
-            # Draw solid white background
-            pygame.draw.rect(self.screen, (255, 255, 255), (bg_x, bg_y, bg_width, bg_height))
-
-            # Draw each line centered within the background
-            current_y = bg_y + padding
-            for surface in line_surfaces:
-                text_x = bg_x + (bg_width - surface.get_width()) // 2
-                self.screen.blit(surface, (text_x, current_y))
-                current_y += line_height + line_spacing
-                
         except Exception as e:
             self.logger.error(f"Error adding photo overlays: {e}")
     
@@ -895,87 +846,31 @@ class PygameDisplayManager:
         
         Args:
             text: Text to display
-            position: 'left_margin' or 'right_margin'
+            position: 'top_center' (location) or 'bottom_right' (date)
         """
         try:
-            # Use same font and styling as photos
-            font_size = self.config.get('OVERLAY_FONT_SIZE', 36)
+            font_size = self.config.get('OVERLAY_FONT_SIZE', 72)
+            padding = 10
+            margin = 20
             overlay_font = self._get_font(font_size)
-            
-            text_surface = overlay_font.render(text, True, (0, 0, 0))  # Black text
+
+            text_surface = overlay_font.render(text, True, (0, 0, 0))
             text_width = text_surface.get_width()
             text_height = text_surface.get_height()
-            
-            # Create background sized exactly to text dimensions (matching photos)
-            padding = 8
+
             bg_width = text_width + 2 * padding
             bg_height = text_height + 2 * padding
-            
-            # Calculate actual video display dimensions and border gaps
-            # Get the current video dimensions if available
-            video_display_width = self.screen_width  # Default to full screen
-            
-            # Try to get actual video dimensions from current video metadata
-            if hasattr(self, 'current_video_metadata') and self.current_video_metadata:
-                video_width = self.current_video_metadata.get('width', self.screen_width)
-                video_height = self.current_video_metadata.get('height', self.screen_height)
-                
-                # Calculate how the video is scaled to fit screen while maintaining aspect ratio
-                video_aspect = video_width / video_height if video_height > 0 else 1.0
-                screen_aspect = self.screen_width / self.screen_height
-                
-                if video_aspect > screen_aspect:
-                    # Video is wider - will have letterboxing (black bars top/bottom)
-                    # Video uses full screen width
-                    video_display_width = self.screen_width
-                else:
-                    # Video is taller - will have pillarboxing (black bars left/right)
-                    # Video width is constrained by height
-                    video_display_width = int(self.screen_height * video_aspect)
-            
-            # Calculate the actual border gap on each side
-            total_gap = self.screen_width - video_display_width
-            gap_per_side = total_gap // 2
-            
-            # Calculate center point of each gap and center overlay there
-            if gap_per_side > bg_width:
-                # Enough space to center overlay in gap
-                if position == 'left_margin':
-                    # Center overlay in left gap (0 to gap_per_side)
-                    gap_center = gap_per_side // 2
-                    bg_x = gap_center - bg_width // 2
-                elif position == 'right_margin':
-                    # Center overlay in right gap (screen_width - gap_per_side to screen_width)
-                    right_gap_start = self.screen_width - gap_per_side
-                    gap_center = right_gap_start + gap_per_side // 2
-                    bg_x = gap_center - bg_width // 2
-                else:
-                    # Default to left gap
-                    gap_center = gap_per_side // 2
-                    bg_x = gap_center - bg_width // 2
-            else:
-                # Gap too small for overlay, fall back to minimal margins
-                margin = 10
-                if position == 'left_margin':
-                    bg_x = margin
-                elif position == 'right_margin':
-                    bg_x = self.screen_width - bg_width - margin
-                else:
-                    bg_x = margin
-            
-            # Center vertically in screen
-            bg_y = (self.screen_height - bg_height) // 2
-            
-            # Draw solid white background (same as photos)
+
+            if position == 'top_center':
+                bg_x = (self.screen_width - bg_width) // 2
+                bg_y = margin
+            else:  # bottom_right
+                bg_x = self.screen_width - bg_width - margin
+                bg_y = self.screen_height - bg_height - margin
+
             pygame.draw.rect(self.screen, (255, 255, 255), (bg_x, bg_y, bg_width, bg_height))
-            
-            # Position text at the center of the background
-            text_x = bg_x + bg_width // 2 - text_width // 2
-            text_y = bg_y + bg_height // 2 - text_height // 2
-            
-            # Draw text centered on the white background
-            self.screen.blit(text_surface, (text_x, text_y))
-            
+            self.screen.blit(text_surface, (bg_x + padding, bg_y + padding))
+
         except Exception as e:
             self.logger.error(f"Error rendering margin overlay: {e}")
     
@@ -987,13 +882,13 @@ class PygameDisplayManager:
                 for overlay in overlays:
                     overlay_type = overlay.get('type')
                     text = overlay.get('text', '')
-                    position = overlay.get('position', 'left_margin')
-                    
+                    position = overlay.get('position', 'bottom_right')
+
                     if not text:
                         continue
-                        
+
                     # Render date and location overlays using photo styling
-                    if overlay_type in ['date', 'location'] and position in ['left_margin', 'right_margin']:
+                    if overlay_type in ['date', 'location'] and position in ['top_center', 'bottom_right']:
                         self._render_margin_overlay(text, position)
             
             # Countdown timer - use consistent styling with photos

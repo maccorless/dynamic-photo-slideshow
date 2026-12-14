@@ -5,6 +5,8 @@ Handles Apple Photos integration, album verification, photo loading, and video d
 
 import logging
 import random
+import threading
+import time
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 from datetime import datetime, timezone
@@ -43,6 +45,17 @@ class PhotoManager:
         self.last_cache_check = None
         self._personal_uuid_map = None
 
+
+        # Daily new-photo refresh state (startup already did a full load)
+        self._refresh_interval = self.config.get('new_photo_check_interval', 86400) or 86400
+        self._next_refresh_at = time.time() + self._refresh_interval
+        self._refresh_lock = threading.Lock()
+        self._refresh_running = False
+        self._refresh_thread = None
+        self._last_refresh_check = None
+        self._newest_cache_key = None
+        self._newest_cache_value = None
+        
         # Initialize video manager for v3.0 video support
         try:
             self.video_manager = VideoManager(self.logger)
@@ -389,10 +402,15 @@ class PhotoManager:
             if self.config.get('shuffle_photos', True):
                 random.shuffle(photos)
                 self.logger.debug(f"Using all {len(photos)} photos in random order")
-            
+
             if log_search:
                 matched_count = len(all_photos)
+                # DIAGNOSTIC: Count final videos vs photos after all filtering
+                final_videos = [p for p in photos if p.get('media_type') == 'video']
+                final_images = [p for p in photos if p.get('media_type') == 'image']
+                final_live = [p for p in photos if p.get('media_type') == 'live_photo']
                 self.logger.info(f"Filter results: {matched_count} items matched filters, {len(photos)} loaded ({rejected_count} rejected)")
+                self.logger.info(f"Final media breakdown: {len(final_images)} images, {len(final_videos)} videos, {len(final_live)} live photos")
             
             # Clear any existing cache and force fresh load
             old_cache_count = len(self.photos_cache) if self.photos_cache else 0
@@ -638,6 +656,81 @@ class PhotoManager:
         self.last_cache_check = datetime.now(timezone.utc)
         return False
     
+    def _make_scratch_manager(self) -> "PhotoManager":
+        """Create an isolated PhotoManager used to re-query the library."""
+        return PhotoManager(self.config, self.path_config)
+
+    def maybe_start_daily_refresh(self) -> None:
+        """Cheap check, safe on the display thread: start a background refresh if one is due."""
+        if time.time() < self._next_refresh_at:
+            return
+        with self._refresh_lock:
+            if self._refresh_running or time.time() < self._next_refresh_at:
+                return
+            self._refresh_running = True
+        self._refresh_thread = threading.Thread(
+            target=self.refresh_new_photos, name="daily-photo-refresh", daemon=True)
+        self._refresh_thread.start()
+
+    def refresh_new_photos(self) -> int:
+        """Re-query the library and append photos not already cached.
+
+        Append-only so indices held in slide history stay valid. Never raises.
+        Returns the number of photos added.
+        """
+        with self._refresh_lock:
+            self._refresh_running = True
+        added = 0
+        started = time.time()
+        try:
+            scratch = self._make_scratch_manager()
+            scratch.load_photos()
+            fresh = scratch.photos_cache or []
+            known = {p.get('uuid') for p in (self.photos_cache or [])}
+            new = [p for p in fresh if p.get('uuid') not in known]
+            if new:
+                self.photos_cache = (self.photos_cache or []) + new
+                added = len(new)
+            if fresh and scratch.photos_db is not None:
+                self.photos_db = scratch.photos_db
+            self._last_refresh_check = datetime.now()
+            self._next_refresh_at = time.time() + self._refresh_interval
+            self.logger.info(f"Daily refresh: {added} new items added "
+                             f"({len(self.photos_cache)} total, {time.time() - started:.1f}s)")
+        except Exception as e:
+            self.logger.error(f"Daily photo refresh failed: {e}")
+            self._next_refresh_at = time.time() + 3600
+        finally:
+            with self._refresh_lock:
+                self._refresh_running = False
+        return added
+
+    def get_last_refresh_check(self) -> Optional[datetime]:
+        """When the library was last re-queried by the daily refresh (None if not yet)."""
+        return self._last_refresh_check
+
+    def get_newest_photo_date(self) -> Optional[datetime]:
+        """Capture date of the most recent item in the cache (None if unknown)."""
+        cache = self.photos_cache
+        if not cache:
+            return None
+        key = (id(cache), len(cache))
+        if key == self._newest_cache_key:
+            return self._newest_cache_value
+        best, best_ts = None, None
+        for p in cache:
+            d = p.get('date_taken')
+            if not isinstance(d, datetime):
+                continue
+            try:
+                ts = d.timestamp()
+            except (OverflowError, OSError, ValueError):
+                continue
+            if best_ts is None or ts > best_ts:
+                best, best_ts = d, ts
+        self._newest_cache_key, self._newest_cache_value = key, best
+        return best
+
     def refresh_photos(self) -> List[Dict[str, Any]]:
         """Refresh photos from the album."""
         self.logger.info("Refreshing photos from album")
@@ -950,4 +1043,68 @@ class PhotoManager:
                 
         except Exception as e:
             self.logger.error(f"Error exporting video {photo_data.get('filename', 'unknown')}: {e}")
+            return None
+
+    def export_image_if_needed(self, photo_data: Dict[str, Any]) -> Optional[str]:
+        """Export an image from Apple Photos if it needs export (iCloud)."""
+        if not photo_data.get('needs_export'):
+            return photo_data.get('path')
+        if not photo_data.get('osxphoto_object'):
+            self.logger.error(f"No osxphoto_object found in photo data")
+            return None
+
+        try:
+            import os
+            import hashlib
+
+            osxphoto = photo_data['osxphoto_object']
+
+            # Create persistent cache directory for image exports
+            cache_dir = os.path.join(os.path.expanduser('~'), '.photo_slideshow_cache', 'images')
+            os.makedirs(cache_dir, exist_ok=True)
+
+            # Generate cache filename based on photo UUID
+            photo_uuid = photo_data.get('uuid', '')
+            if not photo_uuid:
+                # Fallback to filename hash if no UUID
+                filename = photo_data.get('filename', 'unknown')
+                photo_uuid = hashlib.md5(filename.encode()).hexdigest()
+
+            # Determine file extension from original filename
+            original_filename = photo_data.get('filename', 'photo.jpg')
+            file_ext = os.path.splitext(original_filename)[1] or '.jpg'
+
+            # Check if already cached
+            cached_path = os.path.join(cache_dir, f"{photo_uuid}{file_ext}")
+            if os.path.exists(cached_path) and os.path.getsize(cached_path) > 0:
+                self.logger.debug(f"Using cached image: {cached_path}")
+                photo_data['path'] = cached_path
+                photo_data['needs_export'] = False
+                return cached_path
+
+            # Export with timing measurement
+            import time
+            start_time = time.time()
+            self.logger.info(f"Exporting image from iCloud: {photo_data.get('filename', 'unknown')}...")
+
+            # Export to cache directory with UUID filename
+            export_paths = osxphoto.export(cache_dir, filename=f"{photo_uuid}{file_ext}", overwrite=True)
+
+            export_time = time.time() - start_time
+
+            if export_paths:
+                exported_path = export_paths[0]
+                file_size = os.path.getsize(exported_path) if os.path.exists(exported_path) else 0
+                self.logger.info(f"Image exported in {export_time:.2f}s ({file_size} bytes): {exported_path}")
+
+                # Update photo_data with exported path for future use
+                photo_data['path'] = exported_path
+                photo_data['needs_export'] = False
+                return exported_path
+            else:
+                self.logger.warning(f"Failed to export image: {photo_data.get('filename', 'unknown')} - export_paths was empty")
+                return None
+
+        except Exception as e:
+            self.logger.error(f"Error exporting image {photo_data.get('filename', 'unknown')}: {e}")
             return None

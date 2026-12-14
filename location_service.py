@@ -14,6 +14,46 @@ from datetime import datetime, timedelta
 from path_config import PathConfig
 from slideshow_exceptions import LocationServiceError, GeocodingError
 
+# ISO 3166-1 alpha-2 → alpha-3 mapping (Nominatim returns alpha-2 in country_code)
+_ALPHA2_TO_ALPHA3 = {
+    'af':'AFG','ax':'ALA','al':'ALB','dz':'DZA','as':'ASM','ad':'AND','ao':'AGO',
+    'ai':'AIA','aq':'ATA','ag':'ATG','ar':'ARG','am':'ARM','aw':'ABW','au':'AUS',
+    'at':'AUT','az':'AZE','bs':'BHS','bh':'BHR','bd':'BGD','bb':'BRB','by':'BLR',
+    'be':'BEL','bz':'BLZ','bj':'BEN','bm':'BMU','bt':'BTN','bo':'BOL','bq':'BES',
+    'ba':'BIH','bw':'BWA','bv':'BVT','br':'BRA','io':'IOT','bn':'BRN','bg':'BGR',
+    'bf':'BFA','bi':'BDI','cv':'CPV','kh':'KHM','cm':'CMR','ca':'CAN','ky':'CYM',
+    'cf':'CAF','td':'TCD','cl':'CHL','cn':'CHN','cx':'CXR','cc':'CCK','co':'COL',
+    'km':'COM','cg':'COG','cd':'COD','ck':'COK','cr':'CRI','ci':'CIV','hr':'HRV',
+    'cu':'CUB','cw':'CUW','cy':'CYP','cz':'CZE','dk':'DNK','dj':'DJI','dm':'DMA',
+    'do':'DOM','ec':'ECU','eg':'EGY','sv':'SLV','gq':'GNQ','er':'ERI','ee':'EST',
+    'sz':'SWZ','et':'ETH','fk':'FLK','fo':'FRO','fj':'FJI','fi':'FIN','fr':'FRA',
+    'gf':'GUF','pf':'PYF','tf':'ATF','ga':'GAB','gm':'GMB','ge':'GEO','de':'DEU',
+    'gh':'GHA','gi':'GIB','gr':'GRC','gl':'GRL','gd':'GRD','gp':'GLP','gu':'GUM',
+    'gt':'GTM','gg':'GGY','gn':'GIN','gw':'GNB','gy':'GUY','ht':'HTI','hm':'HMD',
+    'va':'VAT','hn':'HND','hk':'HKG','hu':'HUN','is':'ISL','in':'IND','id':'IDN',
+    'ir':'IRN','iq':'IRQ','ie':'IRL','im':'IMN','il':'ISR','it':'ITA','jm':'JAM',
+    'jp':'JPN','je':'JEY','jo':'JOR','kz':'KAZ','ke':'KEN','ki':'KIR','kp':'PRK',
+    'kr':'KOR','kw':'KWT','kg':'KGZ','la':'LAO','lv':'LVA','lb':'LBN','ls':'LSO',
+    'lr':'LBR','ly':'LBY','li':'LIE','lt':'LTU','lu':'LUX','mo':'MAC','mg':'MDG',
+    'mw':'MWI','my':'MYS','mv':'MDV','ml':'MLI','mt':'MLT','mh':'MHL','mq':'MTQ',
+    'mr':'MRT','mu':'MUS','yt':'MYT','mx':'MEX','fm':'FSM','md':'MDA','mc':'MCO',
+    'mn':'MNG','me':'MNE','ms':'MSR','ma':'MAR','mz':'MOZ','mm':'MMR','na':'NAM',
+    'nr':'NRU','np':'NPL','nl':'NLD','nc':'NCL','nz':'NZL','ni':'NIC','ne':'NER',
+    'ng':'NGA','nu':'NIU','nf':'NFK','mk':'MKD','mp':'MNP','no':'NOR','om':'OMN',
+    'pk':'PAK','pw':'PLW','ps':'PSE','pa':'PAN','pg':'PNG','py':'PRY','pe':'PER',
+    'ph':'PHL','pn':'PCN','pl':'POL','pt':'PRT','pr':'PRI','qa':'QAT','re':'REU',
+    'ro':'ROU','ru':'RUS','rw':'RWA','bl':'BLM','sh':'SHN','kn':'KNA','lc':'LCA',
+    'mf':'MAF','pm':'SPM','vc':'VCT','ws':'WSM','sm':'SMR','st':'STP','sa':'SAU',
+    'sn':'SEN','rs':'SRB','sc':'SYC','sl':'SLE','sg':'SGP','sx':'SXM','sk':'SVK',
+    'si':'SVN','sb':'SLB','so':'SOM','za':'ZAF','gs':'SGS','ss':'SSD','es':'ESP',
+    'lk':'LKA','sd':'SDN','sr':'SUR','sj':'SJM','se':'SWE','ch':'CHE','sy':'SYR',
+    'tw':'TWN','tj':'TJK','tz':'TZA','th':'THA','tl':'TLS','tg':'TGO','tk':'TKL',
+    'to':'TON','tt':'TTO','tn':'TUN','tr':'TUR','tm':'TKM','tc':'TCA','tv':'TUV',
+    'ug':'UGA','ua':'UKR','ae':'ARE','gb':'GBR','us':'USA','um':'UMI','uy':'URY',
+    'uz':'UZB','vu':'VUT','ve':'VEN','vn':'VNM','vg':'VGB','vi':'VIR','wf':'WLF',
+    'eh':'ESH','ye':'YEM','zm':'ZMB','zw':'ZWE',
+}
+
 
 class LocationService:
     """Handles reverse geocoding and location caching."""
@@ -141,61 +181,6 @@ class LocationService:
         
         self.last_request_time = time.time()
     
-    # ISO 3166-1 alpha-2 → alpha-3 mapping for common countries
-    _ISO2_TO_ISO3 = {
-        'af': 'AFG', 'al': 'ALB', 'dz': 'DZA', 'ad': 'AND', 'ao': 'AGO',
-        'ag': 'ATG', 'ar': 'ARG', 'am': 'ARM', 'au': 'AUS', 'at': 'AUT',
-        'az': 'AZE', 'bs': 'BHS', 'bh': 'BHR', 'bd': 'BGD', 'bb': 'BRB',
-        'by': 'BLR', 'be': 'BEL', 'bz': 'BLZ', 'bj': 'BEN', 'bt': 'BTN',
-        'bo': 'BOL', 'ba': 'BIH', 'bw': 'BWA', 'br': 'BRA', 'bn': 'BRN',
-        'bg': 'BGR', 'bf': 'BFA', 'bi': 'BDI', 'cv': 'CPV', 'kh': 'KHM',
-        'cm': 'CMR', 'ca': 'CAN', 'cf': 'CAF', 'td': 'TCD', 'cl': 'CHL',
-        'cn': 'CHN', 'co': 'COL', 'km': 'COM', 'cd': 'COD', 'cg': 'COG',
-        'cr': 'CRI', 'ci': 'CIV', 'hr': 'HRV', 'cu': 'CUB', 'cy': 'CYP',
-        'cz': 'CZE', 'dk': 'DNK', 'dj': 'DJI', 'dm': 'DMA', 'do': 'DOM',
-        'ec': 'ECU', 'eg': 'EGY', 'sv': 'SLV', 'gq': 'GNQ', 'er': 'ERI',
-        'ee': 'EST', 'sz': 'SWZ', 'et': 'ETH', 'fj': 'FJI', 'fi': 'FIN',
-        'fr': 'FRA', 'ga': 'GAB', 'gm': 'GMB', 'ge': 'GEO', 'de': 'DEU',
-        'gh': 'GHA', 'gr': 'GRC', 'gd': 'GRD', 'gt': 'GTM', 'gn': 'GIN',
-        'gw': 'GNB', 'gy': 'GUY', 'ht': 'HTI', 'hn': 'HND', 'hu': 'HUN',
-        'is': 'ISL', 'in': 'IND', 'id': 'IDN', 'ir': 'IRN', 'iq': 'IRQ',
-        'ie': 'IRL', 'il': 'ISR', 'it': 'ITA', 'jm': 'JAM', 'jp': 'JPN',
-        'jo': 'JOR', 'kz': 'KAZ', 'ke': 'KEN', 'ki': 'KIR', 'kp': 'PRK',
-        'kr': 'KOR', 'kw': 'KWT', 'kg': 'KGZ', 'la': 'LAO', 'lv': 'LVA',
-        'lb': 'LBN', 'ls': 'LSO', 'lr': 'LBR', 'ly': 'LBY', 'li': 'LIE',
-        'lt': 'LTU', 'lu': 'LUX', 'mg': 'MDG', 'mw': 'MWI', 'my': 'MYS',
-        'mv': 'MDV', 'ml': 'MLI', 'mt': 'MLT', 'mh': 'MHL', 'mr': 'MRT',
-        'mu': 'MUS', 'mx': 'MEX', 'fm': 'FSM', 'md': 'MDA', 'mc': 'MCO',
-        'mn': 'MNG', 'me': 'MNE', 'ma': 'MAR', 'mz': 'MOZ', 'mm': 'MMR',
-        'na': 'NAM', 'nr': 'NRU', 'np': 'NPL', 'nl': 'NLD', 'nz': 'NZL',
-        'ni': 'NIC', 'ne': 'NER', 'ng': 'NGA', 'mk': 'MKD', 'no': 'NOR',
-        'om': 'OMN', 'pk': 'PAK', 'pw': 'PLW', 'pa': 'PAN', 'pg': 'PNG',
-        'py': 'PRY', 'pe': 'PER', 'ph': 'PHL', 'pl': 'POL', 'pt': 'PRT',
-        'qa': 'QAT', 'ro': 'ROU', 'ru': 'RUS', 'rw': 'RWA', 'kn': 'KNA',
-        'lc': 'LCA', 'vc': 'VCT', 'ws': 'WSM', 'sm': 'SMR', 'st': 'STP',
-        'sa': 'SAU', 'sn': 'SEN', 'rs': 'SRB', 'sc': 'SYC', 'sl': 'SLE',
-        'sg': 'SGP', 'sk': 'SVK', 'si': 'SVN', 'sb': 'SLB', 'so': 'SOM',
-        'za': 'ZAF', 'ss': 'SSD', 'es': 'ESP', 'lk': 'LKA', 'sd': 'SDN',
-        'sr': 'SUR', 'se': 'SWE', 'ch': 'CHE', 'sy': 'SYR', 'tw': 'TWN',
-        'tj': 'TJK', 'tz': 'TZA', 'th': 'THA', 'tl': 'TLS', 'tg': 'TGO',
-        'to': 'TON', 'tt': 'TTO', 'tn': 'TUN', 'tr': 'TUR', 'tm': 'TKM',
-        'tv': 'TUV', 'ug': 'UGA', 'ua': 'UKR', 'ae': 'ARE', 'gb': 'GBR',
-        'us': 'USA', 'uy': 'URY', 'uz': 'UZB', 'vu': 'VUT', 've': 'VEN',
-        'vn': 'VNM', 'ye': 'YEM', 'zm': 'ZMB', 'zw': 'ZWE',
-        # Territories and non-UN-member states commonly returned by Nominatim
-        'xk': 'XKX', 'ps': 'PSE', 'eh': 'ESH', 'hk': 'HKG', 'mo': 'MAC',
-        'tw': 'TWN', 'ax': 'ALA', 'gg': 'GGY', 'je': 'JEY', 'im': 'IMN',
-        'gl': 'GRL', 'fo': 'FRO', 'sj': 'SJM', 'bv': 'BVT', 'aw': 'ABW',
-        'cw': 'CUW', 'sx': 'SXM', 'bq': 'BES', 'bl': 'BLM', 'mf': 'MAF',
-        'gp': 'GLP', 'mq': 'MTQ', 're': 'REU', 'yt': 'MYT', 'gf': 'GUF',
-        'pm': 'SPM', 'nc': 'NCL', 'pf': 'PYF', 'wf': 'WLF', 'tf': 'ATF',
-        'pr': 'PRI', 'vi': 'VIR', 'gu': 'GUM', 'mp': 'MNP', 'as': 'ASM',
-        'um': 'UMI', 'vg': 'VGB', 'ky': 'CYM', 'tc': 'TCA', 'ms': 'MSR',
-        'ai': 'AIA', 'bm': 'BMU', 'fk': 'FLK', 'sh': 'SHN', 'io': 'IOT',
-        'gs': 'SGS', 'cx': 'CXR', 'cc': 'CCK', 'nf': 'NFK', 'ck': 'COK',
-        'nu': 'NIU', 'tk': 'TKL', 'pn': 'PCN',
-    }
-
     def _extract_location_string(self, data: Dict[str, Any]) -> Optional[str]:
         """Extract location string from geocoding API response."""
         address = data.get('address', {})
@@ -208,14 +193,23 @@ class LocationService:
 
         if city:
             location_parts.append(city)
+        
+        country_code = address.get('country_code', '').lower()
 
-        country_code2 = (address.get('country_code') or '').lower()
-        country_iso3 = self._ISO2_TO_ISO3.get(country_code2)
-        if not country_iso3 and address.get('country'):
-            country_iso3 = address['country']
-        if country_iso3:
-            location_parts.append(country_iso3)
+        # Skip state for US locations — city alone is sufficient
+        if country_code != 'us':
+            state = (address.get('state') or
+                     address.get('province') or
+                     address.get('region'))
+            if state:
+                location_parts.append(state)
 
+        country_alpha3 = _ALPHA2_TO_ALPHA3.get(country_code)
+        if country_alpha3:
+            location_parts.append(country_alpha3)
+        elif address.get('country'):
+            location_parts.append(address['country'])  # fallback to full name
+        
         return ', '.join(location_parts) if location_parts else None
     
     def clear_cache(self) -> None:

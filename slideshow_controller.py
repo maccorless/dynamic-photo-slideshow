@@ -251,8 +251,10 @@ class SlideshowController:
     def _get_video_duration(self, video_path: str) -> float:
         """Get video duration in seconds using ffprobe."""
         try:
+            import shutil
+            ffprobe_bin = shutil.which('ffprobe') or '/opt/homebrew/bin/ffprobe'
             cmd = [
-                'ffprobe', '-v', 'quiet', '-print_format', 'json', 
+                ffprobe_bin, '-v', 'quiet', '-print_format', 'json',
                 '-show_format', video_path
             ]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
@@ -372,6 +374,10 @@ class SlideshowController:
     
     def _check_cache_refresh(self) -> None:
         """Check if it's time to refresh the photo cache and do so if needed."""
+        try:
+            self.photo_manager.maybe_start_daily_refresh()
+        except Exception as e:
+            self.logger.debug(f"Daily refresh trigger failed: {e}")
         current_time = time.time()
         if current_time - self.last_cache_check >= self.cache_refresh_interval:
             self.logger.debug("Checking for new photos (periodic cache refresh)")
@@ -670,9 +676,14 @@ class SlideshowController:
             
             self.current_photo_pair = photos
             self.logger.debug(f"Displaying portrait pair: {photos[0].get('filename', 'Unknown')}, {photos[1].get('filename', 'Unknown')}")
-            
+
+            # Export images from iCloud if needed
+            for photo in photos:
+                if photo.get('media_type') == 'image' and photo.get('needs_export'):
+                    self.photo_manager.export_image_if_needed(photo)
+
             # Slide ID already assigned during slide creation
-            
+
             # Display the photo pair
             self.display_manager.display_photo(photos, location_string, slideshow_timer)
             
@@ -695,9 +706,13 @@ class SlideshowController:
             
             self.current_photo_pair = photo
             self.logger.debug(f"Displaying single photo: {photo.get('filename', 'Unknown')}")
-            
+
+            # Export image from iCloud if needed
+            if photo.get('media_type') == 'image' and photo.get('needs_export'):
+                self.photo_manager.export_image_if_needed(photo)
+
             # Slide ID already assigned during slide creation
-            
+
             # Display the photo
             self.display_manager.display_photo(photo, location_string, slideshow_timer)
             
@@ -742,6 +757,11 @@ class SlideshowController:
                     return False
             
             if video_path:
+                # Skip immediately if file isn't on disk (iCloud-optimized / offline)
+                if not os.path.exists(video_path):
+                    self.logger.warning(f"Video file not on disk, skipping: {os.path.basename(video_path)}")
+                    return False
+
                 video_index = slide.get('photo_indices', [0])[0]
                 total_count = self.photo_manager.get_photo_count()
                 overlays = self._create_video_overlays(video, video_index, total_count, location_string)
@@ -910,7 +930,7 @@ class SlideshowController:
             overlays.append({
                 'type': 'date',
                 'text': date_str,
-                'position': 'left_margin'  # Match photo overlay positioning
+                'position': 'bottom_right'  # date: bottom-right corner
             })
             self.logger.debug(f"[VIDEO-OVERLAY-CREATE] Added date overlay: {date_str}")
         else:
@@ -921,7 +941,7 @@ class SlideshowController:
             overlays.append({
                 'type': 'location',
                 'text': location_string,
-                'position': 'right_margin'  # Match photo overlay positioning
+                'position': 'top_center'  # location: top-center
             })
             self.logger.debug(f"[VIDEO-OVERLAY-CREATE] Added location overlay: {location_string}")
         else:
@@ -1216,6 +1236,15 @@ class SlideshowController:
                     
                     if photo_data and hasattr(self, 'display_manager'):
                         try:
+                            # Export images from iCloud if needed
+                            if isinstance(photo_data, list):
+                                for photo in photo_data:
+                                    if photo.get('media_type') == 'image' and photo.get('needs_export'):
+                                        self.photo_manager.export_image_if_needed(photo)
+                            elif isinstance(photo_data, dict):
+                                if photo_data.get('media_type') == 'image' and photo_data.get('needs_export'):
+                                    self.photo_manager.export_image_if_needed(photo_data)
+
                             self.display_manager.display_photo(photo_data, location_string, slideshow_timer)
                         except Exception as e:
                             self.logger.error(f"Error re-displaying photo after resume: {e}")

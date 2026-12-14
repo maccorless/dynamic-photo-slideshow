@@ -39,6 +39,7 @@ class SlideshowConfig:
         "download_batch_size": 100,
         "max_year_percentage": 0.3,
         "cache_refresh_check_interval": 3600,
+        "new_photo_check_interval": 86400,
         "NAV_HISTORY_SIZE": 100,
         "DEBUG_SCALING": False,
         "LOGGING_VERBOSE": False,
@@ -68,7 +69,7 @@ class SlideshowConfig:
         "show_countdown_timer": True,
         "show_date_overlay": True,
         "show_location_overlay": True,
-        "OVERLAY_FONT_SIZE": 36,  # Font size for date/location overlay (12-120)
+        "OVERLAY_FONT_SIZE": 72,  # Font size for date/location overlay (12-120)
         
         # Test/Debug settings
         'video_test_mode': False  # If True, only shows videos in rotation for testing
@@ -151,7 +152,7 @@ class SlideshowConfig:
         elif key in ["PHOTO_TIMER",
                      "CACHE_SIZE_LIMIT_GB", "max_recent_photos", "fallback_photo_limit",
                      "min_fallback_photos", "progress_log_interval", "download_batch_size",
-                     "cache_refresh_check_interval"]:
+                     "cache_refresh_check_interval", "new_photo_check_interval"]:
             return isinstance(value, int) and value > 0
         elif key == "OVERLAY_FONT_SIZE":
             return isinstance(value, int) and 12 <= value <= 120
