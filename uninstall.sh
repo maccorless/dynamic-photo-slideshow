@@ -25,6 +25,10 @@ remove_directory() {
         
         read -p "   Remove this directory? (yes/no): " -r
         if [[ $REPLY =~ ^[Yy]es$ ]]; then
+            if [ -z "$dir" ] || [ "$dir" = "/" ] || [ "$dir" = "$HOME" ]; then
+                echo "   ❌ Refusing to remove unexpected path: '$dir'"
+                return 1
+            fi
             if [[ "$dir" == /Applications/* ]] || [[ "$dir" == /opt/* ]]; then
                 sudo rm -rf "$dir"
             else
@@ -116,7 +120,7 @@ if [ "$REMOVED_NEW" = true ]; then
     echo "✅ Photo Slideshow has been completely removed"
     echo ""
     echo "To reinstall:"
-    echo "  curl -O https://raw.githubusercontent.com/maccorless/dynamic-photo-slideshow/photo-video-voice/install.sh"
+    echo "  curl -O https://raw.githubusercontent.com/maccorless/dynamic-photo-slideshow/main/install.sh"
     echo "  chmod +x install.sh"
     echo "  ./install.sh"
 else

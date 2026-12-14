@@ -399,7 +399,7 @@ class PygameDisplayManager:
                     # Get location string specifically for this photo
                     try:
                         individual_location = self.controller._get_location_string(photo_data)
-                    except:
+                    except Exception:
                         individual_location = location_string
                 else:
                     individual_location = individual_location or location_string
@@ -774,7 +774,7 @@ class PygameDisplayManager:
             if self.current_video:
                 try:
                     self.current_video.close()
-                except:
+                except Exception:
                     pass
             self.current_video = None
             
@@ -1457,7 +1457,7 @@ class PygameDisplayManager:
         if size not in self._font_cache:
             try:
                 self._font_cache[size] = pygame.font.SysFont('Arial', size)
-            except:
+            except Exception:
                 self._font_cache[size] = pygame.font.Font(None, size)
         return self._font_cache[size]
 

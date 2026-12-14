@@ -141,6 +141,11 @@ if [ -d "$INSTALL_DIR" ]; then
     read -p "Remove existing installation and reinstall? (yes/no): " -r
     if [[ $REPLY =~ ^[Yy]es$ ]]; then
         echo "🗑️  Removing existing installation..."
+        # Never run a privileged rm -rf on an empty, root or non-Applications path
+        if [ -z "$INSTALL_DIR" ] || [ "$INSTALL_DIR" = "/" ] || [[ "$INSTALL_DIR" != /Applications/?* ]]; then
+            echo "❌ Refusing to remove unexpected INSTALL_DIR: '$INSTALL_DIR'"
+            exit 1
+        fi
         sudo rm -rf "$INSTALL_DIR"
     else
         echo "Installation cancelled"

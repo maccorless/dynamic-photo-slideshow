@@ -507,7 +507,7 @@ class PhotoManager:
             if photo_date:
                 try:
                     date_str = photo_date.isoformat()
-                except:
+                except Exception:
                     date_str = str(photo_date)
 
             photo_data = {

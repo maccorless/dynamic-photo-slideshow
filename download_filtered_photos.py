@@ -90,7 +90,7 @@ class FilteredPhotoDownloader:
                 try:
                     if hasattr(photo, 'date') and photo.date and photo.date >= cutoff_date:
                         filtered_by_date.append(photo)
-                except:
+                except Exception:
                     # Include photos with unknown dates
                     filtered_by_date.append(photo)
             all_filtered_photos = filtered_by_date

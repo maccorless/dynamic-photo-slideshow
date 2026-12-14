@@ -7,6 +7,7 @@ A fullscreen photo slideshow that connects to Apple Photos with pygame-based dis
 import sys
 import warnings
 import logging
+import logging.handlers
 import pygame
 import os
 import time
@@ -34,7 +35,9 @@ def setup_logging(verbose: bool = False) -> None:
         level=log_level,
         format=log_format,
         handlers=[
-            logging.FileHandler(PathConfig().log_file),
+            # Rotate so the log can't grow without bound (5 MB x 3 backups)
+            logging.handlers.RotatingFileHandler(
+                PathConfig().log_file, maxBytes=5 * 1024 * 1024, backupCount=3),
             logging.StreamHandler(sys.stdout) if verbose else logging.NullHandler()
         ]
     )
