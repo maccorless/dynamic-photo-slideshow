@@ -377,6 +377,9 @@ class HeadlessSlideshowTests(unittest.TestCase):
         for i in range(int(15 * seconds)):
             frame = np.zeros((240, 320, 3), np.uint8); frame[:] = (30 + i * 3 % 200, 80, 160); w.write(frame)
         w.release()
+        import shutil
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            self.skipTest("ffmpeg/ffprobe not installed (pyvidplayer2 needs them)")
         return path
 
     def run_ticks(self, until, timeout=10):
