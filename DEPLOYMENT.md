@@ -10,7 +10,7 @@ On the runtime machine:
 
 ```bash
 # Download and run the installer
-curl -O https://raw.githubusercontent.com/maccorless/dynamic-photo-slideshow/photo-video-voice/install.sh
+curl -O https://raw.githubusercontent.com/maccorless/dynamic-photo-slideshow/main/install.sh
 chmod +x install.sh
 ./install.sh
 ```
@@ -162,8 +162,8 @@ cat /Applications/PhotoSlideshow/stderr.log.bak
 ### Check for Updates Manually
 ```bash
 cd /Applications/PhotoSlideshow
-git fetch origin photo-video-voice
-git log HEAD..origin/photo-video-voice
+git fetch origin main
+git log HEAD..origin/main
 ```
 
 ## Complete Uninstall

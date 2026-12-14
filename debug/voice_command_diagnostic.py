@@ -254,7 +254,7 @@ class VoiceCommandDiagnostic:
             # Clean up temp file
             try:
                 wav_path.unlink()
-            except:
+            except Exception:
                 pass
                 
         except Exception as e:

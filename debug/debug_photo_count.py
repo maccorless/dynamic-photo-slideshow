@@ -115,7 +115,7 @@ def debug_photo_counts():
             photo_date = getattr(photo, 'date', None)
             if not photo_date:
                 date_issues += 1
-        except:
+        except Exception:
             date_issues += 1
             
         # Check if metadata extraction would fail
@@ -125,7 +125,7 @@ def debug_photo_counts():
                 'filename': getattr(photo, 'filename', 'unknown.jpg'),
                 'path': getattr(photo, 'path', ''),
             }
-        except:
+        except Exception:
             metadata_issues += 1
     
     print(f"Sample of {len(sample_matches)} matching photos:")

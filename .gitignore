@@ -74,3 +74,10 @@ trash/
 credentials.json
 secrets.json
 venv.pre-upgrade/
+
+# Test coverage
+.coverage
+htmlcov/
+
+# Local-only backups
+*.BACKUP

@@ -69,7 +69,7 @@ def download_person_photos(max_photos=5000):
                         if line.strip().startswith('Exported'):
                             try:
                                 exported_count = int(line.split()[1])
-                            except:
+                            except Exception:
                                 pass
                     
                     if exported_count > 0:

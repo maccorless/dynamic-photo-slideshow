@@ -9,7 +9,7 @@ Quick guide to get Photo Slideshow running on a new runtime machine.
 On the runtime machine, open Terminal and run:
 
 ```bash
-curl -O https://raw.githubusercontent.com/maccorless/dynamic-photo-slideshow/photo-video-voice/install.sh
+curl -O https://raw.githubusercontent.com/maccorless/dynamic-photo-slideshow/main/install.sh
 chmod +x install.sh
 ```
 
@@ -106,7 +106,7 @@ brew install ffmpeg
 
 ```bash
 # Download installer
-curl -O https://raw.githubusercontent.com/maccorless/dynamic-photo-slideshow/photo-video-voice/install.sh
+curl -O https://raw.githubusercontent.com/maccorless/dynamic-photo-slideshow/main/install.sh
 chmod +x install.sh
 
 # Run installer
@@ -123,7 +123,7 @@ If you have an old installation at `/opt/slideshow`:
 
 ```bash
 # Install new version first
-curl -O https://raw.githubusercontent.com/maccorless/dynamic-photo-slideshow/photo-video-voice/install.sh
+curl -O https://raw.githubusercontent.com/maccorless/dynamic-photo-slideshow/main/install.sh
 chmod +x install.sh
 ./install.sh
 

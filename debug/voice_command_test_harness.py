@@ -263,7 +263,7 @@ class VoiceRecognitionTester:
             # Clean up temp file
             try:
                 wav_path.unlink()
-            except:
+            except Exception:
                 pass
                 
             return result

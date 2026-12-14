@@ -28,7 +28,7 @@ def debug_fundamental_randomization():
                 date = getattr(photo, 'date', None)
                 if date:
                     date_samples.append((i, str(date)[:10]))
-            except:
+            except Exception:
                 pass
     
     print("Date samples from different positions:")
@@ -72,7 +72,7 @@ def debug_fundamental_randomization():
                 date = getattr(photo, 'date', None)
                 if date:
                     matching_photos.append((photo, str(date)[:10]))
-            except:
+            except Exception:
                 pass
     
     print(f"Found {len(matching_photos)} matching photos in first 1000")
@@ -162,7 +162,7 @@ def debug_fundamental_randomization():
                         recent_count += 1
                     else:
                         older_count += 1
-            except:
+            except Exception:
                 pass
     
     print(f"\nFull library results:")

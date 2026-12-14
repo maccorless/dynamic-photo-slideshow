@@ -88,7 +88,7 @@ def analyze_photo_library():
                 date_obj = datetime.fromisoformat(photo['date'].replace('Z', '+00:00'))
                 year_month = date_obj.strftime('%Y-%m')
                 both_dates[year_month] = both_dates.get(year_month, 0) + 1
-            except:
+            except Exception:
                 continue
     
     # Sort by date and show distribution
