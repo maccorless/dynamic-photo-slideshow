@@ -59,6 +59,11 @@ class SlideshowConfig:
         "ON_THIS_DAY_MODE": "off",         # off | mixed (some memories) | only (memories only)
         "ON_THIS_DAY_WEIGHT": 0.25,        # in mixed mode: chance a slide is a memory
         "ON_THIS_DAY_WINDOW_DAYS": 3,      # +- days around today's date, earlier years only
+        # Play history and failing-photo quarantine
+        "PLAYED_LOG_ENABLED": True,
+        "PLAYED_LOG_RETENTION_DAYS": 365,
+        "QUARANTINE_AFTER_FAILURES": 3,
+        "QUARANTINE_RETRY_DAYS": 7,
         # Night schedule: blank (and optionally sleep the display) between these times
         "SCHEDULE_ENABLED": False,
         "SCHEDULE_SLEEP_START": "23:00",
@@ -165,7 +170,7 @@ class SlideshowConfig:
         "FORCE_CACHE_REFRESH", "DEBUG_SCALING", "LOGGING_VERBOSE", "PORTRAIT_PHOTO_PAIRING",
         "shuffle_photos", "show_countdown_timer", "show_date_overlay", "show_location_overlay",
         "SMART_SHUFFLE", "SCHEDULE_ENABLED", "SCHEDULE_DISPLAY_SLEEP", "REMOTE_CONTROL_ENABLED",
-        "STALL_RECOVERY_ENABLED",
+        "STALL_RECOVERY_ENABLED", "PLAYED_LOG_ENABLED",
         "voice_commands_enabled", "AUDIO_ENABLED", "video_test_mode", "video_playback_enabled",
         "video_auto_play", "video_loop", "video_thumbnail_enabled",
     )
@@ -218,6 +223,12 @@ class SlideshowConfig:
             return self._is_number(value) and 0 <= value <= 1
         elif key == "ON_THIS_DAY_WINDOW_DAYS":
             return self._is_int(value) and 0 <= value <= 30
+        elif key == "PLAYED_LOG_RETENTION_DAYS":
+            return self._is_int(value) and 30 <= value <= 3650
+        elif key == "QUARANTINE_AFTER_FAILURES":
+            return self._is_int(value) and 1 <= value <= 10
+        elif key == "QUARANTINE_RETRY_DAYS":
+            return self._is_int(value) and 1 <= value <= 90
         elif key == "REMOTE_CONTROL_PORT":
             return self._is_int(value) and 1024 <= value <= 65535
         elif key == "REMOTE_CONTROL_BIND":

@@ -148,6 +148,43 @@
           "min": 0,
           "max": 30,
           "unit": "days"
+        },
+        "PLAYED_LOG_ENABLED": {
+          "type": "boolean",
+          "label": "Play History",
+          "description": "Record which photos were shown and track photos that fail to load.",
+          "default": true,
+          "requires_restart": true
+        },
+        "PLAYED_LOG_RETENTION_DAYS": {
+          "type": "integer",
+          "label": "History Kept",
+          "description": "How long play history is kept.",
+          "default": 365,
+          "min": 30,
+          "max": 3650,
+          "unit": "days",
+          "requires_restart": true
+        },
+        "QUARANTINE_AFTER_FAILURES": {
+          "type": "integer",
+          "label": "Strikes Before Quarantine",
+          "description": "Failed loads in a row before a photo is set aside.",
+          "default": 3,
+          "min": 1,
+          "max": 10,
+          "unit": "failures",
+          "requires_restart": true
+        },
+        "QUARANTINE_RETRY_DAYS": {
+          "type": "integer",
+          "label": "Quarantine Length",
+          "description": "Days a failing photo is set aside before it gets another chance.",
+          "default": 7,
+          "min": 1,
+          "max": 90,
+          "unit": "days",
+          "requires_restart": true
         }
       }
     },

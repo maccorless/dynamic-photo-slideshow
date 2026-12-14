@@ -170,6 +170,7 @@ class SlideshowController:
 
         # Auto-skip failed slides (bounded). This loop is the ONLY place that skips
         # forward after a display failure.
+        self._retry_advance_at = None
         max_skips = 3
         skips = 0
         while True:
@@ -183,10 +184,18 @@ class SlideshowController:
 
             if skips >= max_skips:
                 self.logger.error(f"Failed to display slide after {max_skips} skip attempts")
+                self._schedule_retry_advance()
                 return False
             skips += 1
             self.logger.warning(f"Slide failed to display, auto-skipping (attempt {skips}/{max_skips})")
             direction = Direction.NEXT
+
+    def _schedule_retry_advance(self) -> None:
+        """Every candidate in a row failed: try again later (5, 15, 60, 300 s) so the show can't stall."""
+        step = min(self._retry_step, len(self.RETRY_BACKOFF) - 1)
+        self._retry_delay = self.RETRY_BACKOFF[step]
+        self._retry_step = step + 1
+        self._retry_advance_at = time.monotonic() + self._retry_delay
 
     # ========================================
     # SLIDE DETERMINATION - Single responsibility
@@ -398,6 +407,9 @@ class SlideshowController:
         # Stop display manager
         if hasattr(self.display_manager, 'stop'):
             self.display_manager.stop()
+
+        self._finish_current_play()
+        self._close_played_log()
     
     
     
@@ -445,7 +457,7 @@ class SlideshowController:
                 photo = self.photo_manager.get_photo_by_index(photo_index)
                 if not photo:
                     return False
-                if self.photo_manager.is_blocked(photo):
+                if self.photo_manager.is_excluded(photo):
                     return False
             return True
         except Exception as e:
@@ -508,12 +520,17 @@ class SlideshowController:
             # Capture the slide ID BEFORE updating current_slide (for race condition check later)
             incoming_slide_id = slide.get('slide_id')
             
+            # The previous slide is leaving the screen: close its play record
+            self._finish_current_play()
+
             # Update current slide state
             self.current_slide = slide
             self.slideshow_timer = slide['slide_timer']
             
             # Display the slide content (photos/videos)
+            self._slide_failures = []
             result = self._display_slide_content(slide)
+            self._record_outcome_safely(slide, bool(result))
             slide_type = slide.get('type', 'unknown')
             self.logger.debug(f"[DISPLAY] Displayed {slide_type} slide: success={result}")
             
@@ -565,6 +582,85 @@ class SlideshowController:
             self.logger.error(f"[DISPLAY] Unexpected error displaying slide: {e}")
             return False
     
+    # ---- play log / photo health -----------------------------------------------------------
+    def _record_outcome_safely(self, slide: Dict[str, Any], ok: bool) -> None:
+        """A bug in the bookkeeping must never turn a displayed slide into a failure."""
+        try:
+            self._record_outcome(slide, ok)
+        except Exception as e:
+            self.logger.error(f"[HEALTH] Could not record slide outcome: {e}")
+
+    @staticmethod
+    def _slide_kind(slide: Dict[str, Any]) -> str:
+        t = slide.get('type')
+        return 'video' if t == 'video' else 'pair' if t == 'portrait_pair' else 'photo'
+
+    def _record_outcome(self, slide: Dict[str, Any], ok: bool) -> None:
+        health = self.photo_manager.photo_health
+        log = getattr(self.photo_manager, 'played_log', None)
+        if ok:
+            self._retry_step = 0
+            self._retry_advance_at = None
+            kind = self._slide_kind(slide)
+            plays = []
+            for photo in slide.get('photos') or []:
+                if not isinstance(photo, dict) or not photo.get('uuid'):
+                    continue
+                health.note_success(photo['uuid'], photo.get('filename', ''))
+                if log is not None:
+                    pid = log.record_play(photo['uuid'], photo.get('filename', ''), kind, 'shown')
+                    plays.append((pid, time.monotonic()))
+            self._current_plays = plays
+            return
+        now = time.monotonic()
+        for photo, reason, err in list(self._slide_failures):
+            uuid = photo.get('uuid') if isinstance(photo, dict) else None
+            if not uuid:
+                continue
+            filename = photo.get('filename', '')
+            before = health.total_fails(uuid)
+            health.note_failure(uuid, filename, reason, err)
+            struck = health.total_fails(uuid) > before
+            if not struck:
+                # Not a strike (outage, cooldown, neutral reason): log at most one row per
+                # reason per few minutes so an outage cannot flood the log.
+                last = self._last_neutral_row.get(reason)
+                if last is not None and now - last < self.NEUTRAL_ROW_INTERVAL:
+                    continue
+                if reason not in ('memory', 'transient', 'test', 'display_error'):
+                    continue            # an un-struck real failure is a retry of a known one
+                self._last_neutral_row[reason] = now
+            if log is not None:
+                log.record_play(uuid, filename, self._slide_kind(slide), reason, error=str(err)[:300])
+
+    def _finish_current_play(self) -> None:
+        """Record how long the slide on screen was shown. Idempotent."""
+        plays, self._current_plays = self._current_plays, []
+        log = getattr(self.photo_manager, 'played_log', None)
+        if not plays or log is None:
+            return
+        now = time.monotonic()
+        for pid, started in plays:
+            try:
+                log.set_seconds(pid, max(0.0, min(3600.0, now - started)))
+            except Exception as e:
+                self.logger.debug(f"set_seconds failed: {e}")
+
+    def _close_played_log(self) -> None:
+        log = getattr(self.photo_manager, 'played_log', None)
+        if log is None:
+            return
+        try:
+            log.flush(1.0)
+            log.close()
+        except Exception as e:
+            self.logger.debug(f"Closing play log failed: {e}")
+
+    def _note_display_exception(self, slide: Dict[str, Any], e: BaseException) -> None:
+        photos = [p for p in (slide.get('photos') or []) if isinstance(p, dict)]
+        reason = 'memory' if isinstance(e, MemoryError) else 'display_error'
+        self._slide_failures = [(photos[0] if photos else {}, reason, f"{type(e).__name__}: {e}")]
+
     def _display_slide_content(self, slide: Dict[str, Any]) -> bool:
         """Display the actual slide content (photos/videos)."""
         slide_type = slide['type']
@@ -581,6 +677,7 @@ class SlideshowController:
                 return False
         except Exception as e:
             self.logger.error(f"[DISPLAY] Error displaying {slide_type} content: {e}")
+            self._note_display_exception(slide, e)
             return False
     
     # REMOVED: _start_slide_timer - replaced by _start_slide_timer_new (SlideTimerManager)
@@ -733,14 +830,18 @@ class SlideshowController:
             # Slide ID already assigned during slide creation
 
             # Display the photo pair
-            self.display_manager.display_photo(photos, location_string, slideshow_timer)
-            
+            shown = bool(self.display_manager.display_photo(photos, location_string, slideshow_timer))
+            self._slide_failures = list(getattr(self.display_manager, 'last_display_failures', []) or [])
+            if not shown:
+                return False
+
             # Track statistics - portrait pair counts as 2 photos
             self.stats_photos_displayed += 2
             return True
             
         except Exception as e:
             self.logger.error(f"Error displaying portrait pair: {e}")
+            self._note_display_exception(slide, e)
             return False
     
     # REMOVED: _display_slide_portrait_pair - dead code, replaced by _display_slide_with_timer()
@@ -762,14 +863,18 @@ class SlideshowController:
             # Slide ID already assigned during slide creation
 
             # Display the photo
-            self.display_manager.display_photo(photo, location_string, slideshow_timer)
-            
+            shown = bool(self.display_manager.display_photo(photo, location_string, slideshow_timer))
+            self._slide_failures = list(getattr(self.display_manager, 'last_display_failures', []) or [])
+            if not shown:
+                return False
+
             # Track statistics - single photo
             self.stats_photos_displayed += 1
             return True
             
         except Exception as e:
             self.logger.error(f"Error displaying single photo: {e}")
+            self._note_display_exception(slide, e)
             return False
     
     # REMOVED: _display_slide_single_photo - dead code, replaced by _display_slide_with_timer()
@@ -802,12 +907,14 @@ class SlideshowController:
                 else:
                     self.logger.error(f"Failed to export video: {video.get('filename', 'unknown')}")
                     self.logger.error(f"Video data for debugging: {video}")
+                    self._slide_failures = [(video, 'export_failed', 'video export failed')]
                     return False
             
             if video_path:
                 # Skip immediately if file isn't on disk (iCloud-optimized / offline)
                 if not os.path.exists(video_path):
                     self.logger.warning(f"Video file not on disk, skipping: {os.path.basename(video_path)}")
+                    self._slide_failures = [(video, 'file_missing', f"not on disk: {os.path.basename(video_path)}")]
                     return False
 
                 video_index = slide.get('photo_indices', [0])[0]
@@ -830,13 +937,17 @@ class SlideshowController:
                     return True
                 else:
                     self.logger.error(f"Failed to display video: {video_path}")
+                    self._slide_failures = (list(getattr(self.display_manager, 'last_display_failures', []) or [])
+                                            or [(video, 'load_failed', 'display_video returned False')])
                     return False
             else:
                 self.logger.error("Video path not found in slide")
+                self._slide_failures = [(video, 'file_missing', 'no video path')]
                 return False
                 
         except Exception as e:
             self.logger.error(f"Error displaying video: {e}")
+            self._note_display_exception(slide, e)
             return False
     
     # REMOVED: _display_slide_video - dead code, replaced by _display_slide_with_timer()
@@ -862,7 +973,8 @@ class SlideshowController:
         if candidate:
             cand_index, cand_uuid = candidate
             cand_photo = self.photo_manager.get_photo_by_index(cand_index)
-            if cand_photo and cand_photo.get('uuid') == cand_uuid:
+            if (cand_photo and cand_photo.get('uuid') == cand_uuid
+                    and not self.photo_manager.is_excluded(cand_photo)):
                 return cand_photo, cand_index
 
         attempts = 0
@@ -904,7 +1016,7 @@ class SlideshowController:
             import random
             candidate_videos = [
                 p for p in self.photo_manager.photos_cache
-                if p.get('media_type') == 'video'
+                if p.get('media_type') == 'video' and not self.photo_manager.is_excluded(p)
             ]
 
             if not candidate_videos:
@@ -1309,6 +1421,8 @@ class SlideshowController:
                                 if photo_data.get('media_type') == 'image' and photo_data.get('needs_export'):
                                     self.photo_manager.export_image_if_needed(photo_data)
 
+                            # Re-draw of a slide already counted/logged: the result is
+                            # intentionally ignored (no play or strike for a resume).
                             self.display_manager.display_photo(photo_data, location_string, slideshow_timer)
                         except Exception as e:
                             self.logger.error(f"Error re-displaying photo after resume: {e}")
@@ -1381,6 +1495,35 @@ class SlideshowController:
         if self.path_config is not None:
             health_path = self.path_config.get_custom_path('.photo_slideshow_health.json', 'cache')
         self.health = HealthMonitor(health_path)
+        # Play log / photo health (the log itself lives on the PhotoManager)
+        self._current_plays: List[tuple] = []          # [(play_id, monotonic start)] of what is on screen
+        self._slide_failures: List[tuple] = []         # [(photo, reason, error)] from the last display
+        self._retry_advance_at: Optional[float] = None
+        self._retry_delay = 0
+        self._retry_step = 0
+        self._last_neutral_row: Dict[str, float] = {}
+        self._attach_health()
+
+    # Class-level defaults keep partially constructed controllers (tests) working.
+    _retry_advance_at: Optional[float] = None
+    _retry_delay = 0
+    _retry_step = 0
+    _current_plays: tuple = ()
+    _slide_failures: tuple = ()
+    RETRY_BACKOFF = (5, 15, 60, 300)
+    NEUTRAL_ROW_INTERVAL = 300.0
+
+    def _attach_health(self) -> None:
+        """Open the play log once at startup (never for a controller without a path config)."""
+        if self.path_config is None or not hasattr(self.photo_manager, 'attach_health'):
+            return
+        try:
+            self.photo_manager.attach_health(self.path_config, self.config)
+            log = getattr(self.photo_manager, 'played_log', None)
+            if log is not None:
+                threading.Thread(target=log.prune, name="PlayedLogPrune", daemon=True).start()
+        except Exception as e:
+            self.logger.warning(f"Play log unavailable: {e}")
 
     # ---- commands (remote control / future inputs) -------------------------------------
     def submit_command(self, cmd: str) -> bool:
@@ -1462,6 +1605,7 @@ class SlideshowController:
         self.is_asleep = True
         self._manual_sleep = manual
         self._paused_for_sleep = bool(self.is_playing)
+        self._finish_current_play()
         if self._paused_for_sleep:
             self._toggle_play_pause()
         self.display_manager.blank_screen()
@@ -1534,7 +1678,19 @@ class SlideshowController:
                 self.health.reset_advance_clock()
                 self.advance_slideshow(TriggerType.TIMER, Direction.NEXT)
 
+        self._maintain_photo_health(mono)
+
         self.health.beat(**self._health_state())
+
+    def _maintain_photo_health(self, mono: float) -> None:
+        try:
+            self.photo_manager.reinstate_due()          # rate-limited to once a minute inside
+        except Exception as e:
+            self.logger.debug(f"reinstate_due failed: {e}")
+        if (self._retry_advance_at is not None and mono >= self._retry_advance_at
+                and self.is_running and not self.is_paused and not self.is_asleep):
+            self.logger.info("[HEALTH] Retrying after a run of failed slides")
+            self.advance_slideshow(TriggerType.TIMER, Direction.NEXT)
 
     def _apply_staged_photos(self) -> None:
         """Swap in a photo list prepared by a background reload (e.g. after a filter change).
@@ -1549,7 +1705,18 @@ class SlideshowController:
             "paused": bool(self.is_paused),
             "asleep": bool(self.is_asleep),
             "photo_count": self.photo_manager.get_photo_count(),
+            **self._photo_health_state(),
         }
+
+    def _photo_health_state(self) -> Dict[str, Any]:
+        try:
+            counts = self.photo_manager.photo_health.counts()
+            log = getattr(self.photo_manager, 'played_log', None)
+            return {"quarantined": counts["quarantined"], "locked": counts["locked"],
+                    "played_log_ok": bool(log.ok) if log is not None else False,
+                    "plays_dropped": int(log.dropped) if log is not None else 0}
+        except Exception:
+            return {"quarantined": 0, "locked": 0, "played_log_ok": False, "plays_dropped": 0}
 
     # ---- status for the remote page / health file -------------------------------------------
     def get_status(self) -> Dict[str, Any]:
@@ -1682,6 +1849,8 @@ class SlideshowController:
         if hasattr(self, 'voice_service'):
             self.voice_service.stop_listening_service()
         
+        self._finish_current_play()
+        self._close_played_log()
         self.display_manager.destroy()
     
     # REMOVED: _run_event_loop - dead code, replaced by display_manager.start_event_loop()

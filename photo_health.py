@@ -118,6 +118,12 @@ class PhotoHealth:
         with self._lock:
             return self._excluded(self._states.get(uuid), self._clock())
 
+    def total_fails(self, uuid: Optional[str]) -> int:
+        """Strikes recorded so far for a photo (0 if unknown); lets callers see if a failure counted."""
+        with self._lock:
+            st = self._states.get(uuid) if uuid else None
+            return int((st or {}).get("total_fails") or 0)
+
     def due_for_retry(self) -> List[str]:
         """Quarantined photos whose retry time has passed (on probation)."""
         with self._lock:

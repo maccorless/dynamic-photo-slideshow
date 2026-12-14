@@ -21,6 +21,8 @@ except ImportError:
 
 from blocklist import BlockList
 from cache_manager import CacheManager
+from photo_health import PhotoHealth
+from played_log import PlayedLog
 from path_config import PathConfig
 from slideshow_exceptions import (
     PhotoLibraryError, AlbumNotFoundError, PhotoLoadError, 
@@ -49,6 +51,12 @@ class PhotoManager:
 
         # "Never show again" list (persisted next to the other cache files)
         self.blocklist = BlockList(self.path_config.get_custom_path('.photo_slideshow_blocklist.json', 'cache'))
+
+        # Per-photo health and play log. In-memory/no-op until the controller calls
+        # attach_health(); scratch managers and bare PhotoManager(cfg) never create a db/thread.
+        self.played_log = None
+        self.photo_health = PhotoHealth(None)
+        self._last_reinstate = float('-inf')
 
         # No-repeat shuffle: a shuffled "bag" of cache indices, refilled when empty.
         self._bag: List[int] = []
@@ -667,6 +675,44 @@ class PhotoManager:
         uuid = photo.get('uuid') if isinstance(photo, dict) else photo
         return bool(uuid) and uuid in self.blocklist
 
+    def is_excluded(self, photo) -> bool:
+        """Blocked by the user, or quarantined/locked by the health tracker."""
+        uuid = photo.get('uuid') if isinstance(photo, dict) else photo
+        return bool(uuid) and (uuid in self.blocklist or self.photo_health.is_excluded(uuid))
+
+    def attach_health(self, path_config=None, config=None) -> None:
+        """Build the real PlayedLog + PhotoHealth. Called once by the controller at startup."""
+        path_config = path_config or self.path_config
+        config = config if config is not None else self.config
+        enabled = bool(config.get('PLAYED_LOG_ENABLED', True))
+        path = (path_config.get_custom_path('.photo_slideshow_played.db', 'cache')
+                if enabled else None)
+        log = PlayedLog(path, retention_days=int(config.get('PLAYED_LOG_RETENTION_DAYS', 365)))
+        self.played_log = log if enabled else None
+        self.photo_health = PhotoHealth(
+            log if enabled else None,
+            strikes=int(config.get('QUARANTINE_AFTER_FAILURES', 3)),
+            retry_days=int(config.get('QUARANTINE_RETRY_DAYS', 7)))
+
+    def reinstate_due(self, min_interval: float = 60.0) -> int:
+        """Put photos whose quarantine has expired back into the shuffle bag (at random spots)."""
+        now = time.monotonic()
+        if now - self._last_reinstate < min_interval:
+            return 0
+        self._last_reinstate = now
+        due = set(self.photo_health.due_for_retry())
+        if not due:
+            return 0
+        cache = self.photos_cache or []
+        self._refresh_bag(cache)
+        in_bag = set(self._bag)
+        n = 0
+        for i, photo in enumerate(cache):
+            if photo.get('uuid') in due and i not in in_bag:
+                self._bag.insert(random.randint(0, len(self._bag)), i)
+                n += 1
+        return n
+
     def _refresh_bag(self, cache: List[Dict[str, Any]]) -> None:
         """Keep the shuffle bag consistent with the cache (which only ever grows in place)."""
         n = len(cache)
@@ -687,11 +733,16 @@ class PhotoManager:
         for _ in range(2):                       # at most one refill
             while self._bag:
                 idx = self._bag.pop()
-                if idx < len(cache) and not self.is_blocked(cache[idx]):
+                if idx < len(cache) and not self.is_excluded(cache[idx]):
                     return idx
             self._bag = list(range(len(cache)))
             random.shuffle(self._bag)
-        return random.randint(0, len(cache) - 1)   # everything blocked: don't loop forever
+        return self._fallback_index(cache)   # everything excluded: don't loop forever
+
+    def _fallback_index(self, cache) -> int:
+        """Nothing eligible from the usual paths: prefer any non-excluded photo, else anything."""
+        ok = [i for i, p in enumerate(cache) if not self.is_excluded(p)]
+        return random.choice(ok) if ok else random.randint(0, len(cache) - 1)
 
     def _consume_from_bag(self, idx: int) -> None:
         """Photos shown some other way (as a pair partner, as a memory) count as shown this cycle."""
@@ -716,9 +767,9 @@ class PhotoManager:
             return self._next_from_bag(cache)
         for _ in range(20):
             idx = random.randint(0, len(cache) - 1)
-            if not self.is_blocked(cache[idx]):
+            if not self.is_excluded(cache[idx]):
                 return idx
-        return random.randint(0, len(cache) - 1)
+        return self._fallback_index(cache)
 
     def _on_this_day_map(self, cache) -> Dict[tuple, List[int]]:
         key = (id(cache), len(cache))
@@ -746,7 +797,7 @@ class PhotoManager:
                 if i >= len(cache):
                     continue
                 taken = cache[i].get('date_taken')
-                if taken.year != today.year and not self.is_blocked(cache[i]):
+                if taken.year != today.year and not self.is_excluded(cache[i]):
                     candidates.append(i)
         if not candidates:
             return None
@@ -762,7 +813,7 @@ class PhotoManager:
         portrait_indices = [i for i, photo in enumerate(cache)
                             if photo.get('orientation') == 'portrait'
                             and photo.get('media_type') in media_types
-                            and not self.is_blocked(photo)]
+                            and not self.is_excluded(photo)]
         if not portrait_indices:
             return None
         # Prefer portraits that haven't been shown yet in this shuffle cycle, then ones not

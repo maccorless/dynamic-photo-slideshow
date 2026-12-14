@@ -2,8 +2,12 @@
 import errno
 import logging
 import os
+import json
 import shutil
+import sqlite3
 import sys
+import threading
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +31,8 @@ if HAVE_DEPS:
     from path_config import PathConfig
     import pygame_display_manager
     from pygame_display_manager import PygameDisplayManager
+    from photo_manager import PhotoManager
+    from slideshow_controller import SlideshowController, TriggerType, Direction
 
 
 def make_photo(folder: Path, name: str, portrait=False):
@@ -244,6 +250,354 @@ class DisplayFailureReportingTests(unittest.TestCase):
     def test_video_without_metadata_still_records(self):
         self.assertFalse(self.display.play_video(str(self.dir / "nope.mov"), 5))
         self.assertEqual(len(self.display.last_display_failures), 1)
+
+
+DAYS = 86400.0
+
+
+@unittest.skipUnless(HAVE_DEPS, "pygame/Pillow not installed")
+class ControllerHealthIntegrationTests(unittest.TestCase):
+    """Real controller + display manager + PhotoManager over generated JPEGs (SDL dummy)."""
+    GOOD = 5
+
+    @classmethod
+    def setUpClass(cls):
+        logging.disable(logging.CRITICAL)
+
+    @classmethod
+    def tearDownClass(cls):
+        logging.disable(logging.NOTSET)
+
+    def build(self, photos, **cfg_over):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.paths = PathConfig.create_for_testing(self.dir)
+        self.cfg = SlideshowConfig(self.paths)
+        settings = {"PHOTO_TIMER": 5, "show_countdown_timer": False, "voice_commands_enabled": False,
+                    "TRANSITION_EFFECT": "cut", "PORTRAIT_PHOTO_PAIRING": False}
+        settings.update(cfg_over)
+        self.cfg.config.update(settings)
+        self.pm = PhotoManager(self.cfg, self.paths)
+        self.pm.photos_cache = [p(self.dir) if callable(p) else p for p in photos]
+        self.display = PygameDisplayManager(self.cfg)
+        self.c = SlideshowController(self.cfg, self.pm, self.display, self.paths)
+        self.c.block_input = lambda reason: None
+        self.c.unblock_input = lambda: None
+        self.c.is_running = True
+        self.c.is_playing = True
+        self.now = [1_000_000.0]
+        self.pm.photo_health._clock = lambda: self.now[0]
+        self.addCleanup(self.cleanup)
+        return self.c
+
+    def cleanup(self):
+        self.c.is_running = False
+        if self.c.current_timer_manager:
+            self.c.current_timer_manager.cancel_all_timers(wait_for_threads=False)
+        if self.pm.played_log is not None:
+            self.pm.played_log.close()
+        pygame.quit()
+
+    @staticmethod
+    def good(i, portrait=False):
+        return lambda d: make_photo(d, f"good{i}.jpg", portrait)
+
+    @staticmethod
+    def bad(i, portrait=False):
+        return lambda d: make_garbage(d, f"bad{i}.jpg", portrait)
+
+    def advance(self, n=1):
+        res = []
+        for _ in range(n):
+            self.now[0] += 400          # past the per-photo strike cooldown
+            res.append(self.c.advance_slideshow(TriggerType.KEY_NEXT, Direction.NEXT))
+        return res
+
+    def rows(self, where="1", args=()):
+        log = self.pm.played_log
+        log.flush(2.0)
+        conn = sqlite3.connect(str(log.path))
+        try:
+            return conn.execute(f"SELECT uuid, outcome, kind, error, seconds, id FROM plays WHERE {where}",
+                                args).fetchall()
+        finally:
+            conn.close()
+
+    def shown_uuids(self):
+        return [r[0] for r in self.rows("outcome='shown'")]
+
+    # ---- recording ---------------------------------------------------------------------
+    def test_shown_photo_is_logged(self):
+        self.build([self.good(i) for i in range(self.GOOD)])
+        self.assertEqual(self.advance(3), [True] * 3)
+        self.assertEqual(len(self.rows("outcome='shown' AND kind='photo'")), 3)
+        total = sum((self.pm.photo_health._states[u]["show_count"] for u in self.pm.photo_health._states))
+        self.assertEqual(total, 3)
+
+    def test_corrupt_photo_is_skipped_and_logged(self):
+        self.build([self.good(i) for i in range(self.GOOD)] + [self.bad(0)])
+        for _ in range(20):
+            self.assertEqual(self.advance(), [True])
+            self.assertNotIn("bad0.jpg", [p["uuid"] for p in self.c.current_slide["photos"]])
+        self.assertGreaterEqual(len(self.rows("uuid='bad0.jpg' AND outcome='load_failed'")), 1)
+        self.assertEqual(self.rows("uuid='bad0.jpg' AND outcome='shown'"), [])
+        self.assertGreaterEqual(len(set(self.shown_uuids())), 3)
+
+    def test_failed_pair_partner_not_credited(self):
+        self.build([self.bad(0, True), self.good(1, True)] + [self.good(i) for i in range(2, 6)],
+                   PORTRAIT_PHOTO_PAIRING=True)
+        calls = []
+        def pick():
+            calls.append(1)
+            return 0 if len(calls) == 1 else 2 + len(calls) % 4
+        self.pm.get_random_photo_index = pick
+        self.pm.get_random_portrait_image_index = lambda: 1
+        self.assertEqual(self.advance(), [True])
+        self.assertEqual(len(self.rows("uuid='bad0.jpg' AND outcome='load_failed'")), 1)
+        self.assertEqual(self.rows("uuid='good1.jpg'"), [])
+        self.assertEqual(self.pm.photo_health.total_fails("good1.jpg"), 0)
+        self.assertNotIn("good1.jpg", self.pm.photo_health._states)
+
+    def test_pair_success_logs_each_partner_as_pair(self):
+        self.build([self.good(0, True), self.good(1, True)], PORTRAIT_PHOTO_PAIRING=True)
+        self.assertEqual(self.advance(), [True])
+        self.assertEqual(sorted(r[0] for r in self.rows("kind='pair'")), ["good0.jpg", "good1.jpg"])
+        self.assertEqual(len(self.c._current_plays), 2)
+
+    def test_exhausted_skips_schedule_retry_and_maintenance_advances(self):
+        self.build([self.bad(i) for i in range(3)])
+        self.assertIsNone(self.c._retry_advance_at)
+        self.assertEqual(self.advance(), [False])
+        self.assertIsNotNone(self.c._retry_advance_at)
+        self.pm.photos_cache = [make_photo(self.dir, f"g{i}.jpg") for i in range(3)]
+        self.c._retry_advance_at = time.monotonic() - 1
+        self.c.periodic_maintenance(force=True)
+        self.assertIsNone(self.c._retry_advance_at)
+        self.assertIsNotNone(self.c.current_slide)
+        self.assertEqual(len(self.rows("outcome='shown'")), 1)
+
+    def test_retry_waits_while_paused_or_asleep(self):
+        self.build([self.bad(0)])
+        self.advance()
+        self.pm.photos_cache = [make_photo(self.dir, "g.jpg")]
+        self.c._retry_advance_at = time.monotonic() - 1
+        self.c.is_paused = True
+        self.c.periodic_maintenance(force=True)
+        self.assertIsNotNone(self.c._retry_advance_at)
+        self.c.is_paused = False
+        self.c.is_asleep = True
+        self.c._manual_sleep = True
+        self.c.periodic_maintenance(force=True)
+        self.assertIsNotNone(self.c._retry_advance_at)
+
+    def test_retry_backoff_grows_and_success_resets(self):
+        self.build([self.bad(i) for i in range(3)])
+        delays = []
+        for _ in range(5):
+            self.advance()
+            delays.append(self.c._retry_delay)
+        self.assertEqual(delays, [5, 15, 60, 300, 300])
+        self.assertAlmostEqual(self.c._retry_advance_at - time.monotonic(), 300, delta=5)
+        self.pm.photos_cache = [make_photo(self.dir, "g.jpg")]
+        self.c._retry_advance_at = time.monotonic() + 999
+        self.assertEqual(self.advance(), [True])          # success clears the pending retry
+        self.assertIsNone(self.c._retry_advance_at)
+        self.pm.photos_cache = [make_garbage(self.dir, "b.jpg")]
+        self.advance()
+        self.assertEqual(self.c._retry_delay, 5)
+
+    def test_outage_writes_bounded_rows(self):
+        self.build([self.bad(i) for i in range(30)])
+        self.advance(40)                                  # ~160 failed attempts
+        failures = self.rows("outcome!='shown'")
+        self.assertLessEqual(len(failures), 8, len(failures))
+        self.assertGreaterEqual(len(failures), 1)
+
+    def test_seconds_recorded_on_next_slide(self):
+        self.build([self.good(i) for i in range(self.GOOD)])
+        self.advance()
+        pid = self.c._current_plays[0][0]
+        self.c._current_plays = [(pid, time.monotonic() - 42)]
+        self.advance()
+        seconds = [r[4] for r in self.rows("id=?", (pid,))]
+        self.assertAlmostEqual(seconds[0], 42, delta=2)
+
+    def test_sleep_closes_play_and_caps_seconds(self):
+        self.build([self.good(i) for i in range(self.GOOD)])
+        self.advance()
+        pid = self.c._current_plays[0][0]
+        self.c._current_plays = [(pid, time.monotonic() - 99999)]
+        self.c.enter_sleep(manual=True)
+        self.assertEqual(self.c._current_plays, [])
+        self.assertEqual(self.rows("id=?", (pid,))[0][4], 3600)
+
+    def test_stop_finishes_play_closes_log_and_is_idempotent(self):
+        self.build([self.good(i) for i in range(self.GOOD)])
+        self.advance()
+        pid = self.c._current_plays[0][0]
+        self.c._current_plays = [(pid, time.monotonic() - 7)]
+        log = self.pm.played_log
+        self.c.stop()
+        self.c.stop()
+        self.assertFalse(log.ok)
+        conn = sqlite3.connect(str(log.path))
+        try:
+            self.assertAlmostEqual(conn.execute("SELECT seconds FROM plays WHERE id=?", (pid,)).fetchone()[0],
+                                   7, delta=2)
+        finally:
+            conn.close()
+
+    # ---- exclusion ---------------------------------------------------------------------
+    def quarantine(self, uuid):
+        for _ in range(3):
+            self.now[0] += 400
+            self.pm.photo_health.note_failure(uuid, uuid, "load_failed", "x")
+            self.pm.photo_health._consec_failed = 0
+        self.assertTrue(self.pm.photo_health.is_excluded(uuid))
+
+    def test_excluded_never_selected(self):
+        self.build([self.good(i) for i in range(6)] + [self.good(6, True), self.good(7, True)])
+        self.quarantine("good0.jpg")
+        self.quarantine("good6.jpg")
+        self.assertTrue(self.pm.is_excluded("good0.jpg"))
+        self.assertFalse(self.pm.is_blocked("good0.jpg"))
+        for smart in (True, False):
+            self.cfg.config["SMART_SHUFFLE"] = smart
+            for _ in range(200):
+                self.assertNotEqual(self.pm.get_photo_by_index(self.pm.get_random_photo_index())["uuid"], "good0.jpg")
+                self.assertEqual(self.pm.get_photo_by_index(self.pm.get_random_portrait_index())["uuid"], "good7.jpg")
+
+    def test_everything_excluded_fallback_prefers_non_excluded(self):
+        self.build([self.good(i) for i in range(3)])
+        self.quarantine("good0.jpg")
+        self.quarantine("good1.jpg")
+        self.pm._bag = []
+        for _ in range(30):
+            self.assertEqual(self.pm._fallback_index(self.pm.photos_cache), 2)
+
+    def test_on_this_day_skips_excluded(self):
+        from datetime import datetime
+        today = datetime.now()
+        photos = []
+        for i in range(2):
+            ph = make_photo(self.dir if hasattr(self, "dir") else Path(tempfile.mkdtemp()), f"o{i}.jpg")
+            photos.append(ph)
+        self.build(photos)
+        for ph in self.pm.photos_cache:
+            ph["date_taken"] = today.replace(year=today.year - 2)
+        self.quarantine("o0.jpg")
+        for _ in range(30):
+            self.assertEqual(self.pm.get_on_this_day_index(), 1)
+
+    def test_precomputed_candidate_rechecked_when_consumed(self):
+        self.build([self.good(i) for i in range(4)])
+        self.c._next_candidate = (0, "good0.jpg")
+        self.quarantine("good0.jpg")
+        for _ in range(20):
+            photo, _ = self.c._get_random_photo()
+            self.assertNotEqual(photo["uuid"], "good0.jpg")
+            self.c._next_candidate = (0, "good0.jpg")
+
+    def test_filtered_video_respects_exclusion(self):
+        vids = [dict(make_photo(Path(tempfile.mkdtemp()), f"v{i}.jpg"), media_type="video") for i in range(2)]
+        self.build(vids)
+        self.quarantine("v0.jpg")
+        for _ in range(20):
+            self.assertEqual(self.c._get_filtered_video()["uuid"], "v1.jpg")
+
+    def test_reinstate_due_puts_probation_photos_back_in_bag(self):
+        self.build([self.good(i) for i in range(4)])
+        self.assertEqual(self.pm.reinstate_due(min_interval=0), 0)       # nothing due: cheap no-op
+        self.quarantine("good1.jpg")
+        self.pm.get_random_photo_index()
+        self.pm._bag = [i for i in self.pm._bag if i != 1]
+        self.now[0] += 8 * DAYS
+        self.assertEqual(self.pm.reinstate_due(min_interval=0), 1)
+        self.assertIn(1, self.pm._bag)
+        self.assertEqual(self.pm.reinstate_due(min_interval=0), 0)       # not duplicated
+
+    def test_periodic_maintenance_calls_reinstate_due(self):
+        self.build([self.good(i) for i in range(2)])
+        with mock.patch.object(self.pm, "reinstate_due") as m:
+            self.c.periodic_maintenance(force=True)
+        m.assert_called()
+
+    # ---- robustness ---------------------------------------------------------------------
+    def test_record_outcome_bug_never_breaks_a_displayed_slide(self):
+        self.build([self.good(i) for i in range(self.GOOD)])
+        with mock.patch.object(self.pm.photo_health, "note_success", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.advance(), [True])
+        self.assertIsNotNone(self.c.current_timer_manager)
+        self.assertIsNotNone(self.c.current_slide)
+
+    def test_memory_error_is_recorded_without_a_strike(self):
+        self.build([self.good(i) for i in range(self.GOOD)])
+        with mock.patch.object(self.display, "display_photo", side_effect=MemoryError("no")):
+            self.assertEqual(self.advance(), [False])
+        rows = self.rows("outcome='memory'")
+        self.assertTrue(rows)
+        self.assertEqual(self.pm.photo_health.counts(), {"quarantined": 0, "locked": 0})
+        self.assertFalse(self.pm.photo_health.problems()["failing"])
+
+    def test_display_failure_does_not_count_stats(self):
+        self.build([self.bad(0)])
+        self.advance()
+        self.assertEqual(self.c.stats_photos_displayed, 0)
+
+    # ---- setup / settings ----------------------------------------------------------------
+    def test_played_log_disabled_setting_runs_in_memory(self):
+        self.build([self.good(i) for i in range(self.GOOD)], PLAYED_LOG_ENABLED=False)
+        self.assertIsNone(self.pm.played_log)
+        self.assertEqual(self.advance(3), [True] * 3)
+        self.assertFalse(list(self.dir.glob(".photo_slideshow_played.db*")))
+        self.assertEqual(sum(s["show_count"] for s in self.pm.photo_health._states.values()), 3)
+
+    def test_health_file_contains_counts(self):
+        self.build([self.good(i) for i in range(self.GOOD)])
+        self.advance()
+        self.quarantine("good0.jpg")
+        self.c.health.beat(force=True, **self.c._health_state())
+        data = json.loads(self.c.health.path.read_text())
+        self.assertEqual(data["quarantined"], 1)
+        self.assertEqual(data["locked"], 0)
+        self.assertIs(data["played_log_ok"], True)
+        self.assertEqual(data["plays_dropped"], 0)
+
+    def test_attach_health_builds_real_log_at_cache_path(self):
+        self.build([self.good(0)])
+        self.assertIsNotNone(self.pm.played_log)
+        self.assertEqual(self.pm.played_log.path, Path(self.paths.get_custom_path(".photo_slideshow_played.db", "cache")))
+        self.assertTrue(self.pm.played_log.ok)
+        self.assertEqual(self.pm.photo_health.strikes, 3)
+        self.assertEqual(self.pm.photo_health.retry_days, 7)
+
+    def test_bare_and_scratch_managers_create_no_db_and_no_thread(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        paths = PathConfig.create_for_testing(d)
+        cfg = SlideshowConfig(paths)
+        before = [t for t in threading.enumerate() if t.name == "PlayedLogWriter"]
+        pm = PhotoManager(cfg, paths)
+        scratch = pm._make_scratch_manager()
+        for m in (pm, scratch):
+            self.assertIsNone(m.played_log)
+            self.assertFalse(m.photo_health.is_excluded("x"))
+        self.assertEqual([t for t in threading.enumerate() if t.name == "PlayedLogWriter"], before)
+        self.assertEqual([f.name for f in d.rglob("*") if f.name.endswith(".db")], [])
+
+    def test_new_settings_validate(self):
+        cfg = SlideshowConfig.__new__(SlideshowConfig)
+        cases = {"PLAYED_LOG_ENABLED": ([True, False], [1, "yes", None]),
+                 "PLAYED_LOG_RETENTION_DAYS": ([30, 365, 3650], [29, 3651, 0, -1, True, 1.5]),
+                 "QUARANTINE_AFTER_FAILURES": ([1, 3, 10], [0, 11, -1, True]),
+                 "QUARANTINE_RETRY_DAYS": ([1, 7, 90], [0, 91, -1, False])}
+        for key, (good, bad) in cases.items():
+            for v in good:
+                self.assertTrue(cfg._validate_config_value(key, v), (key, v))
+            for v in bad:
+                self.assertFalse(cfg._validate_config_value(key, v), (key, v))
+        for key in cases:
+            self.assertIn(key, SlideshowConfig.DEFAULT_CONFIG)
 
 
 if __name__ == "__main__":
