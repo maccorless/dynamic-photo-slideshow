@@ -69,5 +69,10 @@ existing 161 tests stay green. DEVELOPMENT.md updated.
   overlay is read-only.
 - 365-day retention for `plays`.
 
+- Outage guard: a failure is not counted if the previous 3 slide attempts all failed (stops an
+  iCloud/network outage quarantining the library); a photo gets at most one strike per 5 minutes.
+- A "failing" list (1-2 strikes, not yet quarantined) is also shown on the dashboard.
+- Recent shuffle works with Smart Shuffle (the bag) only.
+
 ## Left to the builder
 Exact hook points in the controller, SQL, setting labels, dashboard layout.
