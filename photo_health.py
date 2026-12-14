@@ -147,6 +147,11 @@ class PhotoHealth:
             return [u for u, st in self._states.items()
                     if st["status"] == STATUS_QUARANTINED and not self._excluded(st, now)]
 
+    def shown_uuids(self) -> set:
+        """Uuids of photos that have been shown at least once (in-memory snapshot)."""
+        with self._lock:
+            return {u for u, st in self._states.items() if (st.get("show_count") or 0) > 0}
+
     def unlock(self, uuid: str) -> bool:
         with self._lock:
             st = self._states.get(uuid)

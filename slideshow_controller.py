@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import random
+import re
 import threading
 from queue import Queue, Empty
 from typing import Dict, Any, Optional, Tuple, List
@@ -1531,9 +1532,19 @@ class SlideshowController:
             self.logger.warning(f"Play log unavailable: {e}")
 
     # ---- commands (remote control / future inputs) -------------------------------------
-    def submit_command(self, cmd: str) -> bool:
+    ARG_COMMANDS = ("unlock", "unblock_id")
+    STATS_LIST_CAP = 200
+    NEVER_SHOWN_TTL = 60.0
+    _never_shown_cache: Optional[tuple] = None
+
+    def submit_command(self, cmd: str, arg: Optional[str] = None) -> bool:
         """Queue a command from any thread; it runs on the main thread."""
-        if cmd not in self.COMMANDS:
+        if cmd in self.ARG_COMMANDS:
+            if not isinstance(arg, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", arg):
+                return False
+            self.command_queue.put((cmd, arg))
+            return True
+        if cmd not in self.COMMANDS or arg is not None:
             return False
         self.command_queue.put(cmd)
         return True
@@ -1543,20 +1554,25 @@ class SlideshowController:
         done = 0
         while True:
             try:
-                cmd = self.command_queue.get_nowait()
+                item = self.command_queue.get_nowait()
             except Empty:
                 break
             done += 1
+            cmd, arg = item if isinstance(item, tuple) else (item, None)
             try:
-                self._execute_command(cmd)
+                self._execute_command(cmd, arg)
             except Exception as e:
                 self.health.note_error()
                 self.logger.error(f"[COMMAND] '{cmd}' failed: {e}", exc_info=True)
         return done
 
-    def _execute_command(self, cmd: str) -> None:
+    def _execute_command(self, cmd: str, arg: Optional[str] = None) -> None:
         self.logger.debug(f"[COMMAND] {cmd}")
-        if cmd == 'next':
+        if cmd == 'unlock' and arg:
+            self.photo_manager.photo_health.unlock(arg)
+        elif cmd == 'unblock_id' and arg:
+            self.photo_manager.blocklist.remove(arg)
+        elif cmd == 'next':
             self.advance_slideshow(TriggerType.REMOTE, Direction.NEXT)
         elif cmd == 'back':
             self.advance_slideshow(TriggerType.REMOTE, Direction.PREVIOUS)
@@ -1725,6 +1741,45 @@ class SlideshowController:
         except Exception:
             return {"quarantined": 0, "locked": 0, "played_log_ok": None, "plays_dropped": 0}
 
+    # ---- stats for the dashboard (called from the HTTP thread: read snapshots only) ---------
+    def get_stats(self) -> Dict[str, Any]:
+        pm = self.photo_manager
+        log = getattr(pm, 'played_log', None)
+        summary = {}
+        if log is not None:
+            try:
+                summary = log.summary() or {}
+            except Exception as e:
+                self.logger.debug(f"stats summary failed: {e}")
+        photos = pm.get_cached_photos()                      # a copy, safe off the main thread
+        now = time.monotonic()
+        cached = self._never_shown_cache
+        if cached is None or now - cached[0] > self.NEVER_SHOWN_TTL:
+            library = {p.get('uuid') for p in photos if isinstance(p, dict) and p.get('uuid')}
+            cached = (now, len(library - pm.photo_health.shown_uuids()))
+            self._never_shown_cache = cached
+        problems = pm.photo_health.problems()
+        cap = self.STATS_LIST_CAP
+
+        def trim(rows):
+            return [{"uuid": r.get("uuid"), "filename": r.get("filename"), "reason": r.get("reason"),
+                     "error": r.get("error"), "since": r.get("since"), "retry_at": r.get("retry_at")}
+                    for r in rows[:cap]]
+        return {
+            "generated_at": time.time(),
+            "library": len(photos),
+            "shown_today": summary.get("shown_today", 0),
+            "shown_7d": summary.get("shown_7d", 0),
+            "shown_total": summary.get("shown_total", 0),
+            "never_shown": cached[1],
+            "top_shown": summary.get("top_shown", []),
+            "failures_by_reason": summary.get("failures_by_reason", {}),
+            "quarantined": trim(problems["quarantined"]),
+            "failing": trim(problems["failing"]),
+            "locked": trim(problems["locked"]),
+            "blocked": pm.blocklist.entries()[:cap],
+        }
+
     # ---- status for the remote page / health file -------------------------------------------
     def get_status(self) -> Dict[str, Any]:
         slide = self.current_slide or {}
@@ -1760,7 +1815,8 @@ class SlideshowController:
         token = load_or_create_token(self.path_config.get_custom_path('.photo_slideshow_remote_token', 'cache'))
         host = str(self.config.get('REMOTE_CONTROL_BIND', '0.0.0.0'))
         server = RemoteServer(self.submit_command, self.get_status, token, host,
-                              int(self.config.get('REMOTE_CONTROL_PORT', 8765)))
+                              int(self.config.get('REMOTE_CONTROL_PORT', 8765)),
+                              stats=self.get_stats)
         if not server.start():
             return None
         self.remote_server = server

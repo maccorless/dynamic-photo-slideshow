@@ -34,6 +34,14 @@ class BlockList:
     def uuids(self) -> set:
         return set(self._items)
 
+    def entries(self) -> List[Dict]:
+        """Blocked photos as {uuid, filename, added}, newest first (a snapshot copy)."""
+        with self._lock:
+            rows = [{"uuid": u, "filename": v.get("filename", ""), "added": v.get("added", 0)}
+                    for u, v in self._items.items()]
+        rows.sort(key=lambda r: r["added"], reverse=True)
+        return rows
+
     # ---- changes -------------------------------------------------------------------------
     def add(self, uuid: Optional[str], filename: str = "") -> bool:
         """Block a photo. Returns True if it was newly added."""
