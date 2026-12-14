@@ -2,6 +2,7 @@
 Settings Window - pygame_gui based settings interface
 """
 
+import time
 import pygame
 import pygame_gui
 import logging
@@ -55,6 +56,9 @@ class SettingsWindow:
         self.tab_container: Optional[pygame_gui.elements.UITabContainer] = None
         self.ok_button: Optional[pygame_gui.elements.UIButton] = None
         self.setting_widgets: Dict[str, Any] = {}  # Track all setting widgets
+        self.status_label = None                    # one-line feedback (bad input etc.)
+        self._status_until = 0.0
+        self._backdrop: Optional[pygame.Surface] = None   # the slide as it was when we opened
         
         self.logger.debug(f"Settings window initialized: {self.window_width}x{self.window_height}")
     
@@ -65,6 +69,9 @@ class SettingsWindow:
             return
         
         self.logger.info("Showing settings window")
+        # Remember the slide so each frame starts from it (re-blitting the dimming layer onto the
+        # previous frame would darken the picture to black) and so we can restore it on close.
+        self._backdrop = self.screen.copy()
         
         # Create UI manager with custom theme
         import os
@@ -118,6 +125,9 @@ class SettingsWindow:
             object_id="#ok_button"
         )
         
+        self.status_label = pygame_gui.elements.UILabel(
+            relative_rect=pygame.Rect(15, button_y + 5, max(100, button_x - 30), 30),
+            text='', manager=self.manager, container=self.window)
         self.is_visible = True
         self.logger.info("Settings window shown")
     
@@ -341,6 +351,13 @@ class SettingsWindow:
         
         # Clear the setting widgets dictionary
         self.setting_widgets.clear()
+        self.status_label = None
+
+        # Put the undimmed slide back (the paused overlay, if any, is redrawn by the callback)
+        if self._backdrop is not None:
+            self.screen.blit(self._backdrop, (0, 0))
+            pygame.display.flip()
+            self._backdrop = None
 
         # Reload photos if filter settings changed
         if getattr(self, '_filter_reload_pending', False):
@@ -445,8 +462,22 @@ class SettingsWindow:
             # Apply live if controller is available and setting doesn't require restart
             self._apply_live_setting(group, setting, new_value)
         else:
-            self.logger.error(f"Failed to set {group}.{setting} = {new_value}")
+            checkbox.setting_value = not new_value          # not saved: put the button back
+            checkbox.set_text("✓ ON" if not new_value else "OFF")
+            checkbox.change_object_id("#checkbox_on" if not new_value else "#checkbox_off")
+            self._notify(f"{self._label_for(group, setting)}: could not be saved")
     
+    def _notify(self, message: str, seconds: float = 5.0) -> None:
+        """Show a short message next to the OK button (and log it)."""
+        self.logger.warning(message)
+        if self.status_label is not None:
+            self.status_label.set_text(message[:70])
+            self._status_until = time.time() + seconds
+
+    def _label_for(self, group: str, setting: str) -> str:
+        s = self.settings_manager.get_schema()["schema"].get(group, {}).get("settings", {}).get(setting, {})
+        return s.get("label", setting)
+
     def _handle_integer_change(self, text_entry) -> None:
         """Handle integer input change."""
         group = text_entry.setting_group
@@ -468,15 +499,12 @@ class SettingsWindow:
                 schema = self.settings_manager.get_schema()
                 s = schema["schema"].get(group, {}).get("settings", {}).get(setting, {})
                 lo, hi = s.get("min", "?"), s.get("max", "?")
-                self.logger.warning(
-                    f"Value {new_value} out of range for {setting} (valid: {lo}–{hi}); "
-                    f"restored to {old_value}"
-                )
+                self._notify(f"{self._label_for(group, setting)}: use {lo} to {hi} (kept {old_value})")
         except ValueError:
             # Not a valid integer, restore previous value
             old_value = self.settings_manager.get_setting(group, setting)
             text_entry.set_text(str(old_value))
-            self.logger.warning(f"Invalid integer for {group}.{setting}, restored to {old_value}")
+            self._notify(f"{self._label_for(group, setting)}: enter a whole number (kept {old_value})")
     
     def _handle_float_change(self, text_entry) -> None:
         """Handle float input change."""
@@ -492,11 +520,11 @@ class SettingsWindow:
             else:
                 old_value = self.settings_manager.get_setting(group, setting)
                 text_entry.set_text(str(old_value))
-                self.logger.warning(f"Invalid value for {group}.{setting}, restored to {old_value}")
+                self._notify(f"{self._label_for(group, setting)}: value not allowed (kept {old_value})")
         except ValueError:
             old_value = self.settings_manager.get_setting(group, setting)
             text_entry.set_text(str(old_value))
-            self.logger.warning(f"Invalid float for {group}.{setting}, restored to {old_value}")
+            self._notify(f"{self._label_for(group, setting)}: enter a number (kept {old_value})")
 
     def _handle_string_change(self, text_entry) -> None:
         """Handle string input change."""
@@ -509,7 +537,9 @@ class SettingsWindow:
             self.logger.info(f"Setting changed: {group}.{setting} = {new_value}")
             self._apply_live_setting(group, setting, new_value)
         else:
-            self.logger.error(f"Failed to set {group}.{setting} = {new_value}")
+            old_value = self.settings_manager.get_setting(group, setting)
+            text_entry.set_text(str(old_value))
+            self._notify(f"{self._label_for(group, setting)}: value not allowed (kept {old_value})")
 
     def _handle_array_change(self, text_entry) -> None:
         """Handle array input change (comma-separated values)."""
@@ -523,7 +553,9 @@ class SettingsWindow:
             self.logger.info(f"Setting changed: {group}.{setting} = {new_value}")
             self._apply_live_setting(group, setting, new_value)
         else:
-            self.logger.error(f"Failed to set {group}.{setting} = {new_value}")
+            old_value = self.settings_manager.get_setting(group, setting)
+            text_entry.set_text(", ".join(old_value) if isinstance(old_value, list) else str(old_value))
+            self._notify(f"{self._label_for(group, setting)}: value not allowed (kept previous)")
 
     def _handle_enum_change(self, dropdown) -> None:
         """Handle dropdown selection change."""
@@ -541,7 +573,7 @@ class SettingsWindow:
             # Apply live if controller is available and setting doesn't require restart
             self._apply_live_setting(group, setting, new_value)
         else:
-            self.logger.error(f"Failed to set {group}.{setting} = {new_value}")
+            self._notify(f"{self._label_for(group, setting)}: '{new_value}' not allowed")
     
     def _apply_live_setting(self, group: str, setting: str, value: Any) -> None:
         """
@@ -587,8 +619,9 @@ class SettingsWindow:
                 try:
                     pm = self.controller.photo_manager
                     new_photos = pm._load_photos_with_filters(log_search=True)
-                    pm.photos_cache = new_photos
-                    self.logger.info(f"Filter reload complete: {len(new_photos)} photos match new filters")
+                    # Never touch the live cache from this thread: hand the result to the main loop.
+                    if pm.stage_replacement(new_photos):
+                        self.logger.info(f"Filter reload complete: {len(new_photos)} photos match new filters")
                 except Exception as e:
                     self.logger.error(f"Error reloading photos with new filters: {e}")
 
@@ -607,6 +640,9 @@ class SettingsWindow:
         if not self.is_visible or not self.manager:
             return
         
+        if self.status_label is not None and self._status_until and time.time() > self._status_until:
+            self.status_label.set_text('')
+            self._status_until = 0.0
         self.manager.update(time_delta)
     
     def draw(self) -> None:
@@ -614,7 +650,9 @@ class SettingsWindow:
         if not self.is_visible or not self.manager:
             return
         
-        # Draw semi-transparent overlay over frozen slide
+        # Frozen slide, dimmed once per frame
+        if self._backdrop is not None:
+            self.screen.blit(self._backdrop, (0, 0))
         self.screen.blit(self.overlay, (0, 0))
         
         # Draw UI elements

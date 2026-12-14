@@ -947,12 +947,14 @@ class PygameDisplayManager:
         
         # If settings window is open, let it handle events first
         if self.settings_window is not None and self.settings_window.is_open():
-            filtered_events = []
+            passed = []
             for event in events:
-                if not self.settings_window.handle_event(event):
-                    # Event not handled by settings window, pass it through
-                    filtered_events.append(event)
-            return filtered_events
+                self.settings_window.handle_event(event)
+                # While Settings is open nothing may reach the slideshow (a click would go "back",
+                # the wheel would pause, Cmd+S would reopen). Only a request to quit gets through.
+                if event.type == pygame.QUIT:
+                    passed.append(event)
+            return passed
         
         return events
     

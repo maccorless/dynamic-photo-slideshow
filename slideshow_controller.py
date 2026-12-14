@@ -1502,6 +1502,8 @@ class SlideshowController:
             return
         self._last_maintenance = mono
 
+        self._apply_staged_photos()
+
         want_sleep = self._schedule_says_asleep(now)
         if not want_sleep:
             self._sleep_override = False
@@ -1524,6 +1526,14 @@ class SlideshowController:
                 self.advance_slideshow(TriggerType.TIMER, Direction.NEXT)
 
         self.health.beat(**self._health_state())
+
+    def _apply_staged_photos(self) -> None:
+        """Swap in a photo list prepared by a background reload (e.g. after a filter change).
+        Indices in the history and prefetch refer to the old list, so they are dropped."""
+        if self.photo_manager.apply_staged() is not None:
+            self.slide_history.clear()
+            self.history_position = -1
+            self._next_candidate = None
 
     def _health_state(self) -> Dict[str, Any]:
         return {

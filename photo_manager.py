@@ -56,6 +56,8 @@ class PhotoManager:
         self._bag_sig = None         # identity of the cache's first photo (detects a replaced list)
         self._recent_partners = deque(maxlen=50)
         self._recent_otd = deque(maxlen=50)
+        self._staged_cache = None
+        self._staged_lock = threading.Lock()
 
         # "On this day" lookup, rebuilt lazily when the cache changes
         self._otd_key = None
@@ -637,6 +639,29 @@ class PhotoManager:
             return cache[index]
         return None
     
+    # ---- replacing the photo list (filter changes) ---------------------------------------------
+    def stage_replacement(self, new_photos) -> bool:
+        """Offer a freshly loaded list from ANY thread; apply_staged() swaps it in on the main
+        thread. An empty list is refused so a bad filter can't blank the frame."""
+        if not new_photos:
+            self.logger.warning("Filter reload matched no photos; keeping the current photo list")
+            return False
+        with self._staged_lock:
+            self._staged_cache = list(new_photos)
+        return True
+
+    def apply_staged(self) -> Optional[int]:
+        """Main thread: swap in a staged list. Returns the new photo count, or None if nothing staged."""
+        with self._staged_lock:
+            staged, self._staged_cache = self._staged_cache, None
+        if staged is None:
+            return None
+        self.photos_cache = staged
+        self._bag, self._bag_len, self._bag_sig = [], 0, None
+        self._otd_key = None
+        self.logger.info(f"Photo list replaced: {len(staged)} photos")
+        return len(staged)
+
     # ---- photo selection ---------------------------------------------------------------
     def is_blocked(self, photo) -> bool:
         uuid = photo.get('uuid') if isinstance(photo, dict) else photo

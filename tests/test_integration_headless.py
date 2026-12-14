@@ -28,6 +28,8 @@ if HAVE_DEPS:
     from photo_manager import PhotoManager
     from pygame_display_manager import PygameDisplayManager
     from slideshow_controller import SlideshowController, TriggerType, Direction
+    from settings_manager import SettingsManager
+    from main_pygame import PygameSlideshowController
 
 
 def make_library(folder: Path, landscape=6, portrait=4):
@@ -272,6 +274,97 @@ class HeadlessSlideshowTests(unittest.TestCase):
         d._voice_overlay_until = 0                         # time passes
         self.assertTrue(d.tick_overlays())
         self.assertEqual(pygame.image.tobytes(self.corner_pixels(), "RGB"), clean)
+
+    # ---- Settings window ------------------------------------------------------------------------
+    def open_settings(self):
+        sm = SettingsManager(schema_path=str(Path(__file__).resolve().parent.parent / "config_schema.json"),
+                             config_path=str(self.cfg.config_path))
+        self.display.set_controller(self.c, sm)
+        app = PygameSlideshowController(self.cfg, self.pm, self.display, self.paths)
+        app.controller = self.c
+        return app, sm
+
+    def ev(self, kind, **kw):
+        return pygame.event.Event(kind, **kw)
+
+    def test_settings_blocks_slideshow_input_but_lets_quit_through(self):
+        self.show_next()
+        app, _ = self.open_settings()
+        app._open_settings()
+        self.assertTrue(self.display.is_settings_open())
+        pygame.event.clear()
+        for e in (self.ev(pygame.MOUSEBUTTONDOWN, pos=(5, 5), button=1), self.ev(pygame.MOUSEWHEEL, x=0, y=1),
+                  self.ev(pygame.KEYDOWN, key=pygame.K_s, mod=pygame.KMOD_META, unicode="s"),
+                  self.ev(pygame.QUIT)):
+            pygame.event.post(e)
+        passed = self.display.handle_events()
+        self.assertEqual([e.type for e in passed], [pygame.QUIT])
+
+    def test_closing_settings_resumes_only_if_it_paused_the_show(self):
+        self.show_next()
+        app, _ = self.open_settings()
+        app._open_settings()                                   # was playing: Settings pauses it
+        self.assertTrue(self.c.is_paused)
+        self.display.settings_window.hide()
+        self.assertFalse(self.c.is_paused, "show should resume after Settings")
+        self.c.toggle_pause()                                  # user pauses on purpose
+        app._open_settings()
+        self.display.settings_window.hide()
+        self.assertTrue(self.c.is_paused, "closing Settings resumed a show the user had paused")
+
+    def test_settings_dimming_does_not_accumulate_and_close_restores_the_slide(self):
+        self.show_next()
+        app, _ = self.open_settings()
+        surf = pygame.display.get_surface()
+        w_, h_ = surf.get_size()
+        # a bright, visible pixel of the slide that lies outside the settings window
+        probe = max(((x, y) for x in range(2, 80, 7) for y in range(2, h_, 41)),
+                    key=lambda p: sum(surf.get_at(p)[:3]))
+        original = surf.get_at(probe)[:3]
+        self.assertTrue(any(original), "test slide has no visible pixel at the probe")
+        shown_before = pygame.image.tobytes(surf, "RGB")
+        app._open_settings()
+        w = self.display.settings_window
+        w.update(0.016); w.draw()
+        first = surf.get_at(probe)[:3]
+        for _ in range(30):
+            w.update(0.016); w.draw()
+        self.assertEqual(surf.get_at(probe)[:3], first, "dimming accumulates every frame")
+        self.assertTrue(any(first), "slide went black behind Settings")
+        self.assertLess(sum(first), sum(original))             # but it is dimmed
+        w.hide()
+        self.assertEqual(surf.get_at(probe)[:3], original, "slide not restored after closing Settings")
+
+    def test_bad_input_is_reported_in_the_window_and_value_restored(self):
+        self.show_next()
+        app, sm = self.open_settings()
+        app._open_settings()
+        w = self.display.settings_window
+        entry = next(wd for wd in w.setting_widgets.values()
+                     if getattr(wd, "setting_name", "") == "PHOTO_TIMER")
+        old = sm.get_setting(entry.setting_group, "PHOTO_TIMER")
+        entry.set_text("99999999"); w._handle_integer_change(entry)
+        self.assertEqual(sm.get_setting(entry.setting_group, "PHOTO_TIMER"), old)
+        self.assertEqual(entry.get_text(), str(old))
+        self.assertIn("use", w.status_label.text)
+        entry.set_text("abc"); w._handle_integer_change(entry)
+        self.assertIn("whole number", w.status_label.text)
+
+    def test_filter_reload_result_is_applied_on_the_main_thread_and_empty_is_refused(self):
+        self.show_next(); self.show_next()
+        self.assertGreater(len(self.c.slide_history), 0)
+        self.assertFalse(self.pm.stage_replacement([]))        # empty filter result: keep what we have
+        self.assertIsNone(self.pm.apply_staged())
+        self.assertEqual(self.pm.get_photo_count(), 10)
+        import threading
+        t = threading.Thread(target=lambda: self.pm.stage_replacement(make_library(self.dir / "x", 2, 1)
+                                                                      if (self.dir / "x").mkdir() is None else []))
+        t.start(); t.join()
+        self.assertEqual(self.pm.get_photo_count(), 10, "cache changed off the main thread")
+        self.c.periodic_maintenance(force=True)
+        self.assertEqual(self.pm.get_photo_count(), 3)
+        self.assertEqual(self.c.slide_history, [])
+        self.assertTrue(self.show_next())                      # and the show carries on
 
     # ---- commands / status ----------------------------------------------------------------------
     def test_remote_commands_drive_the_real_controller(self):

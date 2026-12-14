@@ -102,17 +102,22 @@ class PygameSlideshowController:
             self.logger.error("[SETTINGS] Settings window not initialized yet")
             return
         
-        # Pause the slideshow if not already paused
-        if not self.controller.is_paused:
+        # Pause the slideshow while Settings is open, but remember whether the user had already
+        # paused it: closing Settings must not resume a show they paused themselves.
+        was_paused = bool(self.controller.is_paused)
+        if not was_paused:
             self.logger.debug("Pausing slideshow before showing settings")
             self.controller.toggle_pause()
-        
-        # Set callback to resume when settings close
+
         def on_settings_close():
-            self.logger.debug("Settings closed, resuming slideshow")
-            if self.controller.is_paused:
-                self.controller.toggle_pause()
-        
+            if was_paused:
+                self.logger.debug("Settings closed; slideshow was paused before, leaving it paused")
+                self.display_manager.show_stopped_overlay()
+            else:
+                self.logger.debug("Settings closed, resuming slideshow")
+                if self.controller.is_paused:
+                    self.controller.toggle_pause()
+
         self.display_manager.settings_window.set_on_close_callback(on_settings_close)
         
         # Show settings window
