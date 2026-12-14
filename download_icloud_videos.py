@@ -42,7 +42,7 @@ def find_missing_videos(album_name=None, person_name=None):
     
     # Filter by person if specified
     if person_name:
-        videos = [v for v in videos if any(person_name.lower() in p.name.lower() for p in v.persons)]
+        videos = [v for v in videos if any(person_name.lower() in p.lower() for p in v.persons)]
         print(f"👤 Filtered to {len(videos)} videos with person '{person_name}'")
     
     # Find missing videos (in iCloud but not local)

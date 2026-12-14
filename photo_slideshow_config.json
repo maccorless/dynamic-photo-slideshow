@@ -29,7 +29,7 @@
   "FILTER_KEYWORD": [],
   "FILTER_AND_OR": "AND",
 
-  "album_name": "",
+  "album_name": "My Album",
   "NAV_HISTORY_SIZE": 50,
   "log_level": "INFO"
 }

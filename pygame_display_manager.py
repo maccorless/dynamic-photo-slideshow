@@ -818,7 +818,7 @@ class PygameDisplayManager:
             
             # Format date if available and enabled (EXACT v2.0 logic)
             if self.config.get('show_date_overlay', True) and photo_data.get('date_taken'):
-                date_str = photo_data['date_taken'].strftime('%B %d, %Y')
+                date_str = photo_data['date_taken'].strftime('%d-%b-%y')
                 overlay_texts.append(date_str)
             
             # Add location if available and enabled

@@ -41,7 +41,8 @@ class PhotoManager:
         self.photos_cache = []
         self.cache_manager = CacheManager(self.config, self.path_config)
         self.last_cache_check = None
-        
+        self._personal_uuid_map = None
+
         # Initialize video manager for v3.0 video support
         try:
             self.video_manager = VideoManager(self.logger)
@@ -60,6 +61,7 @@ class PhotoManager:
         """Connect to Photos library using osxphotos."""
         try:
             self.photos_db = osxphotos.PhotosDB()
+            self._personal_uuid_map = None  # invalidate on reconnect
             self.logger.debug("Successfully connected to Photos library")
             return True
         except (OSError, PermissionError) as e:
@@ -72,160 +74,221 @@ class PhotoManager:
     def verify_album(self) -> bool:
         """Verify that the specified album exists in the Photos library."""
         try:
-            albums = self.photos_db.albums
             album_names = []
             smart_albums = []
-            
-            for album in albums:
+            shared_album_names = []
+
+            for album in self.photos_db.album_info:
                 try:
-                    if hasattr(album, 'title'):
-                        title = album.title
-                        if callable(title):
-                            title = title()
-                        title_str = str(title)
-                        album_names.append(title_str)
-                        
-                        # Track if it's a smart album
-                        if hasattr(album, 'smart') and album.smart:
-                            smart_albums.append(title_str)
-                            
-                    elif isinstance(album, str):
-                        album_names.append(album)
+                    title = album.title
+                    if callable(title):
+                        title = title()
+                    title_str = str(title)
+                    album_names.append(title_str)
+                    if hasattr(album, 'smart') and album.smart:
+                        smart_albums.append(title_str)
                 except (AttributeError, TypeError) as e:
                     self.logger.debug(f"Error processing album: {e}")
                     continue
-            
-            self.logger.info(f"Found {len(album_names)} albums ({len(smart_albums)} smart albums) in Photos library")
-            
-            # Check for exact match (case insensitive)
-            album_found = None
+
+            for album in self.photos_db.album_info_shared:
+                try:
+                    shared_album_names.append(album.title)
+                except (AttributeError, TypeError):
+                    continue
+
+            self.logger.info(f"Found {len(album_names)} personal albums, {len(shared_album_names)} shared albums in Photos library")
+
             for name in album_names:
                 if name.lower() == self.album_name.lower():
-                    album_found = name
-                    break
-            
-            if album_found:
-                album_type = "Smart Album" if album_found in smart_albums else "Album"
-                self.logger.info(f"{album_type} '{album_found}' found in Photos library")
-                return True
-            else:
-                self.logger.warning(f"Album '{self.album_name}' not found.")
-                self.logger.info(f"Available albums: {', '.join(album_names[:10])}")
-                if len(album_names) > 10:
-                    self.logger.info(f"... and {len(album_names) - 10} more")
-                self.logger.info("To use a specific album:")
-                self.logger.info("1. Open settings (Cmd+S) and change 'Album Name'")
-                self.logger.info("2. Or create a new album/Smart Album in Photos app")
-                self.logger.info("Using all photos from library as fallback for now...")
-                return True  # Allow fallback
-                
+                    album_type = "Smart Album" if name in smart_albums else "Album"
+                    self.logger.info(f"{album_type} '{name}' found in Photos library")
+                    return True
+
+            for name in shared_album_names:
+                if name.lower() == self.album_name.lower():
+                    self.logger.info(f"Shared Album '{name}' found in Photos library")
+                    return True
+
+            self.logger.warning(f"Album '{self.album_name}' not found in personal or shared albums.")
+            self.logger.info("To use a specific album:")
+            self.logger.info("1. Open settings (Cmd+S) and change 'Album Name'")
+            self.logger.info("2. Or create a new album/Smart Album in Photos app")
+            self.logger.info("Using all photos from library as fallback for now...")
+            return True  # Allow fallback
+
         except (OSError, AttributeError) as e:
             self.logger.error(f"Error verifying album: {e}")
             return True  # Allow fallback
         except Exception as e:
             raise AlbumNotFoundError(f"Unexpected error verifying album '{self.album_name}': {e}")
+
+    def _find_album(self, name: str):
+        """Find an album by name, searching personal albums first then shared albums."""
+        # photos_db.albums returns strings; album_info returns AlbumInfo objects with .title/.photos
+        for album in self.photos_db.album_info:
+            try:
+                title = album.title
+                if callable(title):
+                    title = title()
+                if str(title).lower() == name.lower():
+                    return album
+            except (AttributeError, TypeError):
+                continue
+
+        for album in self.photos_db.album_info_shared:
+            try:
+                if album.title.lower() == name.lower():
+                    self.logger.info(f"Found '{name}' as a shared album")
+                    return album
+            except (AttributeError, TypeError):
+                continue
+
+        return None
+
+    def _has_active_filters(self) -> bool:
+        """Return True if any photo filter (people/places/keywords) is configured."""
+        return bool(
+            self.config.get('FILTER_PEOPLE', []) or
+            self.config.get('FILTER_PLACES', []) or
+            self.config.get('FILTER_KEYWORD', [])
+        )
+
+    def _get_personal_uuid_map(self) -> dict:
+        """Return a UUID→photo lookup for all personal library photos. Cached per DB connection."""
+        if self._personal_uuid_map is None:
+            self._personal_uuid_map = {p.uuid: p for p in self.photos_db.photos()}
+        return self._personal_uuid_map
+
+    def _load_from_album(self, album, log_search: bool = True) -> List[Dict[str, Any]]:
+        """Load all photos from an album object (personal or shared), bypassing people/keyword filters.
+
+        For shared albums, photos also present in the personal library are loaded
+        from there instead — the personal library version has the full-resolution
+        original, while the shared album scope only stores compressed copies.
+        """
+        photos = []
+        try:
+            album_photos = album.photos
+            if callable(album_photos):
+                album_photos = album_photos()
+
+            if not album_photos:
+                self.logger.warning(f"Album '{album.title}' has no accessible photos")
+                return []
+
+            if log_search:
+                self.logger.info(f"Loading {len(album_photos)} photos from album '{album.title}' (filters bypassed)")
+
+            # Build a UUID → personal library photo lookup so we can prefer the
+            # full-res personal library version over the shared album's compressed copy.
+            personal_by_uuid = self._get_personal_uuid_map()
+            upgraded = 0
+
+            for photo in album_photos:
+                effective = personal_by_uuid.get(photo.uuid, photo)
+                if effective is not photo:
+                    upgraded += 1
+                photo_data = self._extract_photo_metadata(effective)
+                if photo_data:
+                    photos.append(photo_data)
+
+            if log_search and upgraded:
+                self.logger.info(f"Used full-res personal library version for {upgraded}/{len(album_photos)} photos")
+
+            if self.config.get('shuffle_photos', True):
+                random.shuffle(photos)
+
+            self.photos_cache = photos
+
+            if log_search:
+                self.logger.info(f"Loaded {len(photos)} photos from album '{album.title}'")
+
+            return photos
+
+        except (OSError, AttributeError, MemoryError) as e:
+            self.logger.error(f"Error loading from album '{getattr(album, 'title', '?')}': {e}")
+            return []
     
+    def _load_combined(self, log_search: bool = True) -> List[Dict[str, Any]]:
+        """Load photos from album + people/keyword filters, merged and deduplicated.
+
+        Returns the union: all album photos plus any filter-matched photos from
+        the broader library that aren't already in the album.
+        """
+        seen_uuids = set()
+        photos = []
+
+        # First: all photos from the album (no filter restriction), with full-res upgrade.
+        album = self._find_album(self.album_name)
+        if album:
+            try:
+                album_photos_raw = album.photos
+                if callable(album_photos_raw):
+                    album_photos_raw = album_photos_raw()
+
+                if album_photos_raw:
+                    personal_by_uuid = self._get_personal_uuid_map()
+                    upgraded = 0
+                    for photo in album_photos_raw:
+                        effective = personal_by_uuid.get(photo.uuid, photo)
+                        if effective is not photo:
+                            upgraded += 1
+                        photo_data = self._extract_photo_metadata(effective)
+                        if photo_data and photo_data['uuid'] not in seen_uuids:
+                            seen_uuids.add(photo_data['uuid'])
+                            photos.append(photo_data)
+                    if log_search:
+                        self.logger.info(f"Combined: {len(photos)} photos from album '{self.album_name}'")
+                    if log_search and upgraded:
+                        self.logger.info(f"Used full-res personal library version for {upgraded}/{len(album_photos_raw)} album photos")
+            except (OSError, AttributeError, MemoryError) as e:
+                self.logger.error(f"Combined load: error reading album '{self.album_name}': {e}")
+        else:
+            self.logger.warning(f"Album '{self.album_name}' not found in combined mode — using filters only")
+
+        # Second: filter-matched photos from the broader library not already included.
+        filter_photos = self._load_photos_with_filters(log_search=log_search)
+        added = 0
+        for p in filter_photos:
+            if p['uuid'] not in seen_uuids:
+                seen_uuids.add(p['uuid'])
+                photos.append(p)
+                added += 1
+
+        if log_search:
+            self.logger.info(f"Combined: added {added} filter-matched photos, {len(photos)} total")
+
+        if self.config.get('shuffle_photos', True):
+            random.shuffle(photos)
+
+        self.photos_cache = photos
+        return photos
+
     def load_photos(self) -> List[Dict[str, Any]]:
-        """Load photos with filtering by people, places, or album."""
+        """Load photos from album + filters (combined), album only, filters only, or all."""
         if not self.photos_db:
             if not self._connect_to_photos():
                 return []
-        
+
         try:
-            photos = []
-            
-            # Check if any filters are set (non-empty arrays)
-            use_filters = (
-                self.config.get('FILTER_PEOPLE', []) or
-                self.config.get('FILTER_PLACES', []) or
-                self.config.get('FILTER_KEYWORD', [])
-            )
-            
-            if use_filters:
+            use_filters = self._has_active_filters()
+
+            if self.album_name and use_filters:
+                # Both configured: album photos that match the filters (intersection)
+                return self._load_combined()
+
+            if self.album_name:
+                # Album only
+                album = self._find_album(self.album_name)
+                if album:
+                    return self._load_from_album(album)
+                self.logger.warning(f"Album '{self.album_name}' not found — falling back to full library")
                 return self._load_photos_with_filters()
-            
-            # Original album-based loading
-            target_album = None
-            for album in self.photos_db.albums:
-                try:
-                    album_title = album.title
-                    if callable(album_title):
-                        album_title = album_title()
-                    if str(album_title).lower() == self.album_name.lower():
-                        target_album = album
-                        break
-                except (AttributeError, TypeError):
-                    continue
-            
-            if not target_album:
-                self.logger.warning(f"Album '{self.album_name}' not found, falling back to all photos")
-                # Clear any existing cache and force fresh load
-                self.photos_cache = None
-                # Use the filtering system instead of fallback
-                return self._load_photos_with_filters()
-            else:
-                # Process photos from the album
-                try:
-                    # Handle Smart Albums that may not have accessible photos attribute
-                    if hasattr(target_album, 'photos'):
-                        album_photos = target_album.photos
-                        if callable(album_photos):
-                            album_photos = album_photos()
-                        
-                        if album_photos:
-                            self.logger.info(f"Found {len(album_photos)} photos in album '{self.album_name}'")
-                            for photo in album_photos:
-                                photo_data = self._extract_photo_metadata(photo)
-                                if photo_data:
-                                    photos.append(photo_data)
-                        else:
-                            self.logger.warning(f"Album '{self.album_name}' exists but has no photos or photos not accessible")
-                            self.logger.info("This may be a Smart Album with no matching photos or macOS compatibility issue")
-                            # Fallback to shuffled photos from entire library
-                            all_photos = list(self.photos_db.photos())
-                            if self.config.get('shuffle_photos', True):
-                                random.shuffle(all_photos)
-                                self.logger.info("Fallback photos shuffled for random selection")
-                            photos_to_process = all_photos[:self.config.get('fallback_photo_limit')]
-                            for photo in photos_to_process:
-                                photo_data = self._extract_photo_metadata(photo)
-                                if photo_data:
-                                    photos.append(photo_data)
-                                    if len(photos) >= self.config.get('min_fallback_photos'):
-                                        break
-                    else:
-                        self.logger.warning(f"Album '{self.album_name}' found but photos not accessible due to macOS compatibility")
-                        # Fallback to shuffled photos from entire library
-                        all_photos = list(self.photos_db.photos())
-                        if self.config.get('shuffle_photos', True):
-                            random.shuffle(all_photos)
-                            self.logger.info("Fallback photos shuffled for random selection")
-                        photos_to_process = all_photos[:self.config.get('min_fallback_photos')]
-                        for photo in photos_to_process:
-                            photo_data = self._extract_photo_metadata(photo)
-                            if photo_data:
-                                photos.append(photo_data)
-                                if len(photos) >= self.config.get('min_fallback_photos'):
-                                    break
-                except (OSError, AttributeError, MemoryError) as e:
-                    self.logger.error(f"Error accessing album photos: {e}")
-                    # Final fallback with shuffle
-                    all_photos = list(self.photos_db.photos())
-                    if self.config.get('shuffle_photos', True):
-                        random.shuffle(all_photos)
-                        self.logger.info("Final fallback photos shuffled for random selection")
-                    photos_to_process = all_photos[:self.config.get('min_fallback_photos')]
-                    for photo in photos_to_process:
-                        photo_data = self._extract_photo_metadata(photo)
-                        if photo_data:
-                            photos.append(photo_data)
-                            if len(photos) >= self.config.get('min_fallback_photos'):
-                                break
-            
-            self.logger.info(f"Successfully processed {len(photos)} photos from album '{self.album_name}'")
-            self.logger.info(f"Rejected {0} photos during metadata extraction")
-            return photos
-        
+
+            # Filters only (or neither — loads full library)
+            return self._load_photos_with_filters()
+
         except (OSError, MemoryError) as e:
             self.logger.error(f"Error loading photos: {e}")
             return []
@@ -457,8 +520,15 @@ class PhotoManager:
                                 self.logger.debug(f"[EXTRACT-DEBUG] Using derivative for missing {media_type}: {photo_data.get('filename', 'unknown')} -> {os.path.basename(derivative_path)}")
                                 break
                         
-                        # If we found a derivative, use it
+                        # If we found a derivative, use it — but only downgrade a
+                        # video to image when the derivative is a still (e.g. JPEG
+                        # thumbnail). A .mov/.mp4 derivative is still playable video.
                         if photo_data.get('path'):
+                            if photo_data['media_type'] == 'video':
+                                _, ext = os.path.splitext(photo_data['path'])
+                                if ext.lower() not in {'.mov', '.mp4', '.m4v', '.avi', '.mkv'}:
+                                    photo_data['media_type'] = 'image'
+                                    self.logger.debug(f"[EXTRACT-DEBUG] Downgraded video to image (still derivative): {photo_data['filename']}")
                             return photo_data
                     
                     # No derivatives available, reject the photo
@@ -549,7 +619,14 @@ class PhotoManager:
         self.logger.debug(f"Checking for new photos (had {old_count} photos)")
 
         # Get fresh photos from the library (suppress logging for incremental check)
-        new_photos = self._load_photos_with_filters(log_search=False)
+        use_filters = self._has_active_filters()
+        if self.album_name and use_filters:
+            new_photos = self._load_combined(log_search=False)
+        elif self.album_name:
+            album = self._find_album(self.album_name)
+            new_photos = self._load_from_album(album, log_search=False) if album else self._load_photos_with_filters(log_search=False)
+        else:
+            new_photos = self._load_photos_with_filters(log_search=False)
 
         if len(new_photos) != old_count:
             change = len(new_photos) - old_count

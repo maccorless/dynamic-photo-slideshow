@@ -906,7 +906,7 @@ class SlideshowController:
         
         # Add date overlay if available and enabled (same as photos)
         if self.config.get('show_date_overlay', True) and video.get('date_taken'):
-            date_str = video['date_taken'].strftime('%B %d, %Y')
+            date_str = video['date_taken'].strftime('%d-%b-%y')
             overlays.append({
                 'type': 'date',
                 'text': date_str,
