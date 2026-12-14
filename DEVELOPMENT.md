@@ -74,7 +74,7 @@ Set `REMOTE_CONTROL_ENABLED` and restart. The URL, including a secret token, is 
 ## Testing
 
 ```bash
-venv/bin/python -W ignore -m unittest discover -s tests      # ~140 tests, a few seconds
+venv/bin/python -W ignore -m unittest discover -s tests      # ~160 tests, about 15 seconds
 ```
 
 - **Unit tests** cover each module. **`tests/test_integration_headless.py`** drives the real controller + pygame display + photo manager against generated JPEGs using SDL's dummy drivers (no screen, Photos library or network): navigation, history, pause/resume, timer expiry, block list, sleep, commands.
@@ -89,14 +89,15 @@ venv/bin/python -W ignore -m unittest discover -s tests      # ~140 tests, a few
 
 ## Backlog (from the code review)
 
-Fixed: slide-timer/pause races, video pairing, geocoder hammering, photo-cache merge, settings key loss and non-atomic saves, schema/config mismatches, destructive install scripts, personal data in the repo.
+Fixed: slide-timer/pause races, video pairing, geocoder hammering, photo-cache merge, settings key loss and non-atomic saves, schema/config mismatches, destructive install scripts, personal data in the repo, overlays drawn from background threads (countdown/voice are now drawn by `tick_overlays()` on the main thread), Settings window (keeps a user's pause, swallows input while open, reports bad input, no cumulative dimming, filter reload applied on the main thread), blocking video playback (now `play_video` starts it and `tick_video()` runs it from the main loop, so keys, the remote and the sleep schedule keep working), EXIF rotation and non-RGB images, truncated/unbounded iCloud export cache, `path_config` (`~` expansion, private new dirs, `from_dict`).
 
-Open, roughly by priority:
+Accepted / deferred:
 
-1. **Display threads (high):** `show_countdown` (timer thread) and the voice overlay draw and `flip()` off the main thread. Store state and let the main loop draw.
-2. **Settings window:** closing it resumes a show the user had paused; events leak to the main loop while it is open (clicks go back, wheel toggles pause); invalid text input is dropped silently; the filter reload assigns the cache from a daemon thread.
-3. **Video:** error path blocks and double-skips; keyboard skip during playback re-enters `advance_slideshow`; the main loop is blocked during video (no mouse/remote input until it ends, which also delays the sleep schedule); `Video` objects leak on setup errors.
-4. **Images:** use `ImageOps.exif_transpose`; convert non-RGB modes; export iCloud files to `.part` then rename, and prune the export cache.
-5. **`path_config.py`:** `expanduser` on env paths, restrictive cache dir permissions, `from_dict` ignores `base_dir`.
-6. Deleted photos stay in the cache until restart (accepted).
-7. **Voice (deferred):** the `voice_*` keyword settings and threshold are ignored; any word in a sentence triggers an action; overlay drawn from a worker thread; audio goes to Google. The smallest fix is an on-device provider (Vosk/whisper), or drop the feature.
+1. **Deleted photos** stay in the cache until restart (accepted).
+2. **Voice (deferred):** the `voice_*` keyword settings and threshold are ignored; any word in a sentence triggers an action; audio goes to Google. The smallest fix is an on-device provider (Vosk/whisper), or drop the feature.
+3. **GitHub still serves pre-purge commits** by URL and via old pull-request refs (accepted; only GitHub Support or recreating the repo removes them).
+4. Real-frame check still worth doing by eye: portrait iPhone clips (the `-noautorotate` patch), and a long video with pause/resume.
+
+## Video playback model
+
+`display_video` -> `play_video` loads the clip and returns immediately. Each main-loop iteration calls `display_manager.tick_video()`, which draws a frame, pauses/resumes when `controller.is_paused` changes (paused time is not counted), loops short clips up to half of `VIDEO_MAX_TIMER`, and on the natural end calls the completion callback, which sets `timer_advance_requested`. Showing a photo, sleeping or stopping calls `_end_video()` (no callback). A clip that fails to load returns `False`; the controller skips it (bounded auto-skip) with no blocking error screen.

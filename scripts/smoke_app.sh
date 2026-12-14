@@ -4,8 +4,6 @@
 # Usage: scripts/smoke_app.sh [venv_dir] [seconds] [photo_timer]
 set -u
 cd "$(dirname "$0")/.."
-# A video on the first slide blocks the main loop until it ends (known limitation, see DEVELOPMENT.md),
-# so a run cut off mid-video is inconclusive. Retry once (SMOKE_RETRIED=1 marks the retry).
 VENV="${1:-venv}"; SECS="${2:-45}"; TIMER="${3:-5}"
 LIVE="$HOME/.photo_slideshow_config.json"
 WORK="$(mktemp -d /tmp/slideshow_smoke.XXXXXX)"
@@ -15,6 +13,7 @@ import json, os, sys
 live, out, timer = sys.argv[1], sys.argv[2], int(sys.argv[3])
 cfg = json.load(open(live)) if os.path.exists(live) else {}
 cfg["PHOTO_TIMER"] = timer
+cfg["VIDEO_MAX_TIMER"] = 10   # short videos too, so a clip on the first slide cannot eat the run
 cfg["show_countdown_timer"] = True
 json.dump(cfg, open(out, "w"), indent=2)
 PY

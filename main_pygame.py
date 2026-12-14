@@ -219,6 +219,7 @@ class PygameSlideshowController:
             # and heartbeat. All run here so pygame is only ever touched from the main thread.
             try:
                 self.controller.process_pending_commands()
+                self.controller.display_manager.tick_video()
                 self.controller.display_manager.tick_overlays()
                 self.controller.periodic_maintenance()
             except Exception as e:

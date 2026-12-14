@@ -366,6 +366,98 @@ class HeadlessSlideshowTests(unittest.TestCase):
         self.assertEqual(self.c.slide_history, [])
         self.assertTrue(self.show_next())                      # and the show carries on
 
+    # ---- video: non-blocking playback ------------------------------------------------------------
+    def make_clip(self, seconds=2.0):
+        try:
+            import cv2, numpy as np
+        except ImportError:
+            self.skipTest("opencv not installed")
+        path = str(self.dir / f"clip{seconds}.mp4")
+        w = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), 15, (320, 240))
+        for i in range(int(15 * seconds)):
+            frame = np.zeros((240, 320, 3), np.uint8); frame[:] = (30 + i * 3 % 200, 80, 160); w.write(frame)
+        w.release()
+        return path
+
+    def run_ticks(self, until, timeout=10):
+        deadline = time.time() + timeout
+        while not until() and time.time() < deadline:
+            self.display.tick_video(); time.sleep(0.03)
+        return until()
+
+    def test_video_starts_without_blocking_and_completes_exactly_once(self):
+        clip = self.make_clip(2.0)
+        done = []
+        t0 = time.time()
+        self.assertTrue(self.display.play_video(clip, 3, lambda: done.append(1)))
+        self.assertLess(time.time() - t0, 1.0, "play_video blocked until the video ended")
+        self.assertTrue(self.display.video_playing)
+        self.assertTrue(self.run_ticks(lambda: done))
+        self.assertEqual(done, [1])
+        self.assertFalse(self.display.video_playing)
+        self.assertIsNone(self.display.current_video)
+        self.display.tick_video(); self.assertEqual(done, [1])      # nothing fires twice
+
+    def test_main_loop_keeps_serving_input_while_a_video_plays(self):
+        clip = self.make_clip(2.0)
+        self.show_next()
+        self.display.play_video(clip, 6, None)
+        self.c.current_slide = {"type": "video", "photos": [], "slide_timer": 6}
+        self.assertTrue(self.c.submit_command("pause"))
+        self.assertEqual(self.c.process_pending_commands(), 1)       # would never run if the loop were blocked
+        self.assertTrue(self.c.is_paused)
+
+    def test_pause_freezes_the_video_and_resume_continues_it_without_skipping_ahead(self):
+        clip = self.make_clip(2.0)
+        done = []
+        self.display.play_video(clip, 8, lambda: done.append(1))
+        self.c.current_slide = {"type": "video", "photos": [], "slide_timer": 8}
+        self.c.is_playing, self.c.is_paused = False, True            # user pauses
+        self.c._pause_timer_new()
+        start = self.display._video["start"]
+        self.display.tick_video()                                    # the loop notices the pause
+        time.sleep(1.2)
+        for _ in range(5):
+            self.display.tick_video()
+        self.assertIsNotNone(self.display._video["paused_at"])
+        self.assertEqual(done, [])
+        self.c.is_playing, self.c.is_paused = True, False            # and resumes
+        self.c.timer_advance_requested = False
+        self.c._resume_timer_new()
+        self.display.tick_video()
+        self.assertFalse(self.c.timer_advance_requested, "resuming a paused video must not trigger an advance")
+        self.assertGreater(self.display._video["start"] - start, 1.0, "paused time was counted as playing time")
+        self.assertTrue(self.run_ticks(lambda: done))
+
+    def test_navigating_away_mid_video_stops_it_and_never_fires_its_callback(self):
+        clip = self.make_clip(2.0)
+        done = []
+        self.display.play_video(clip, 8, lambda: done.append(1))
+        self.assertTrue(self.display.video_playing)
+        self.assertTrue(self.show_next())                            # user presses next: a photo appears
+        self.assertFalse(self.display.video_playing)
+        self.assertIsNone(self.display._video)
+        for _ in range(5):
+            self.display.tick_video()
+        self.assertEqual(done, [])
+
+    def test_unplayable_video_returns_false_and_leaves_nothing_open(self):
+        bad = self.dir / "broken.mov"; bad.write_bytes(b"not a video")
+        t0 = time.time()
+        self.assertFalse(self.display.play_video(str(bad), 5, lambda: self.fail("callback for a failed video")))
+        self.assertLess(time.time() - t0, 5, "failure screen blocked the loop")
+        self.assertFalse(self.display.video_playing)
+        self.assertIsNone(self.display._video)
+        self.assertFalse(self.display.play_video(str(self.dir / "missing.mov"), 5))
+
+    def test_sleep_stops_a_playing_video(self):
+        clip = self.make_clip(2.0)
+        self.show_next()
+        self.display.play_video(clip, 8, None)
+        self.c.enter_sleep(manual=True)
+        self.assertFalse(self.display.video_playing)
+        self.assertTrue(self.screen_is_black())
+
     # ---- commands / status ----------------------------------------------------------------------
     def test_remote_commands_drive_the_real_controller(self):
         self.show_next()

@@ -640,6 +640,11 @@ class SlideshowController:
     
     def _pause_timer_new(self) -> None:
         """Pause timer using new SlideTimerManager (replaces _pause_timer)."""
+        if self.current_slide and self.current_slide.get('type') == 'video':
+            # Video slides have no photo timer: the display manager pauses/resumes the video
+            # itself (tick_video) and reports completion through its callback.
+            self.paused_remaining_time = None
+            return
         if self.current_timer_manager:
             remaining_time = self.current_timer_manager.pause_timing()
             if remaining_time is None:
@@ -660,6 +665,8 @@ class SlideshowController:
     
     def _resume_timer_new(self) -> None:
         """Resume timer using new SlideTimerManager (replaces _resume_timer)."""
+        if self.current_slide and self.current_slide.get('type') == 'video':
+            return                    # the video itself resumes (see _pause_timer_new)
         if self.current_timer_manager and self.paused_remaining_time is not None:
             # Resume existing paused timer
             slide_type = self.current_slide.get('type', 'unknown') if self.current_slide else 'unknown'
@@ -1517,6 +1524,8 @@ class SlideshowController:
             expected = 10.0
             if self.current_slide:
                 expected = float(self.current_slide.get('slide_timer', 10) or 10)
+                if self.current_slide.get('type') == 'video':
+                    expected = max(expected, float(self.config.get('VIDEO_MAX_TIMER', 60) or 60))
             if self.health.stalled(expected):
                 self.logger.error(f"[HEALTH] No new slide for {self.health.seconds_since_advance():.0f}s "
                                   f"(expected every {expected:.0f}s); forcing advance")

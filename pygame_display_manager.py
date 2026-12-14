@@ -87,6 +87,7 @@ class PygameDisplayManager:
         # Video state
         self.current_video = None
         self.video_playing = False
+        self._video = None                  # state of the video being played (see play_video / tick_video)
         
         # Overlay caching for flicker-free rendering
         self._last_countdown = None
@@ -172,6 +173,7 @@ class PygameDisplayManager:
     
     def display_photo(self, photo_data, location_string: Optional[str] = None, slideshow_timer: Optional[int] = None) -> None:
         """Display a photo using pygame."""
+        self._end_video()                      # a photo replaces any video still playing
         # Handle None location_string for compatibility
         if location_string is None:
             location_string = ""
@@ -412,362 +414,133 @@ class PygameDisplayManager:
             self.logger.error(f"Error displaying paired photos: {e}")
             self._display_error_message("Cannot load paired images")
     
-    def _display_video_error_message(self, message: str, duration_seconds: int = None) -> None:
-        """Display video-specific error message on screen with countdown timer.
-        
-        Args:
-            message: Error message to display
-            duration_seconds: Duration to show error (defaults to slideshow interval from config)
+    def play_video(self, video_path: str, max_duration: int = 15, completion_callback=None,
+                   overlays: List[Dict[str, Any]] = None, video_metadata: Dict[str, Any] = None) -> bool:
+        """Start playing a video and return immediately (non-blocking).
+
+        The main loop calls tick_video() every iteration to draw frames, honour pause/resume and
+        detect the end; completion_callback fires once when the video finishes by itself. Returns
+        False if the video could not be started, in which case nothing is left open and the
+        controller skips to the next slide (no blocking error screen, no double skip).
         """
-        try:
-            # Use slideshow interval from config if duration not specified
-            if duration_seconds is None:
-                duration_seconds = self.config.get('SLIDESHOW_INTERVAL_SECONDS', 10)
-            
-            # Ensure screen is valid
-            if not self.screen or not pygame.display.get_surface():
-                self.logger.error(f"[VIDEO-ERROR-DISPLAY] Cannot show error - screen not initialized")
-                return
-            
-            self.logger.info(f"[VIDEO-ERROR-DISPLAY] Showing error with {duration_seconds}s countdown: {message}")
-            
-            start_time = time.time()
-            last_countdown = -1
-            
-            # Display loop with countdown
-            while True:
-                elapsed = time.time() - start_time
-                remaining = int(duration_seconds - elapsed)
-                
-                # Check if time expired
-                if remaining <= 0:
-                    self.logger.info(f"[VIDEO-ERROR-DISPLAY] Countdown complete - triggering auto-advance")
-                    # Trigger next slide via controller
-                    if hasattr(self, 'controller') and self.controller:
-                        self.logger.info(f"[VIDEO-ERROR-DISPLAY] Calling controller.next_photo()")
-                        self.controller.next_photo()
-                    break
-                
-                # Only redraw when countdown changes
-                if remaining != last_countdown:
-                    with self._surface_lock:
-                        self.screen.fill(self.BLACK)
-                        
-                        # Main error message
-                        error_text = self.font.render("⚠ VIDEO ERROR", True, (255, 100, 100))  # Red color
-                        error_rect = error_text.get_rect(center=(self.screen_width // 2, self.screen_height // 2 - 50))
-                        
-                        # Detail message
-                        detail_text = self.small_font.render(message, True, self.WHITE)
-                        detail_rect = detail_text.get_rect(center=(self.screen_width // 2, self.screen_height // 2 + 10))
-                        
-                        # Skip instruction with auto-advance info
-                        skip_msg = f"Press RIGHT ARROW to skip or auto-advancing in {remaining}s"
-                        skip_text = self.small_font.render(skip_msg, True, (200, 200, 200))
-                        skip_rect = skip_text.get_rect(center=(self.screen_width // 2, self.screen_height // 2 + 60))
-                        
-                        # Countdown timer (top-right corner, same as photo countdown)
-                        countdown_text = self.font.render(f"{remaining}s", True, self.WHITE)
-                        countdown_rect = countdown_text.get_rect(topright=(self.screen_width - 50, 50))
-                        
-                        # Draw messages
-                        self.screen.blit(error_text, error_rect)
-                        self.screen.blit(detail_text, detail_rect)
-                        self.screen.blit(skip_text, skip_rect)
-                        self.screen.blit(countdown_text, countdown_rect)
-                        
-                        pygame.display.flip()
-                        last_countdown = remaining
-                        self.logger.debug(f"[VIDEO-ERROR-DISPLAY] Countdown: {remaining}s")
-                
-                # Check for user input to skip
-                for event in pygame.event.get():
-                    if event.type == pygame.KEYDOWN:
-                        if event.key in [pygame.K_RIGHT, pygame.K_n, pygame.K_ESCAPE]:
-                            self.logger.info(f"[VIDEO-ERROR-DISPLAY] User skipped error message")
-                            # Trigger next slide
-                            if hasattr(self, 'controller') and self.controller:
-                                self.controller.next_photo()
-                            return  # User skipped
-                    elif event.type == pygame.QUIT:
-                        self.logger.info(f"[VIDEO-ERROR-DISPLAY] Quit event received")
-                        return
-                
-                # Small delay to prevent busy loop
-                pygame.time.wait(100)
-                    
-        except Exception as e:
-            self.logger.error(f"[VIDEO-ERROR-DISPLAY] Failed to display error message: {e}")
-            import traceback
-            self.logger.error(f"[VIDEO-ERROR-DISPLAY] Traceback: {traceback.format_exc()}")
-    
-    def play_video(self, video_path: str, max_duration: int = 15, completion_callback=None, overlays: List[Dict[str, Any]] = None, video_metadata: Dict[str, Any] = None) -> bool:
-        """Play video using pyvidplayer2 with overlay support."""
+        video = None
         try:
             self.logger.debug(f"Playing video: {os.path.basename(video_path)}")
-            
-            # Store overlays for use during video playback
+            self._end_video()                                  # whatever was playing, without its callback
             self.current_video_overlays = overlays or []
-            self.logger.debug(f"[VIDEO-OVERLAY-STORE] Stored {len(self.current_video_overlays)} overlays for video playback")
-            if self.current_video_overlays:
-                for i, overlay in enumerate(self.current_video_overlays):
-                    self.logger.debug(f"[VIDEO-OVERLAY-STORE] Overlay {i+1}: {overlay.get('type')} = '{overlay.get('text')}' at {overlay.get('position')}")
-            
-            # Reset countdown state for new slide
             self._reset_countdown_state()
-            
-            # Clean up any existing video first
-            if self.current_video:
-                self.current_video.close()
-                self.current_video = None
-            self.video_playing = False
-            
-            # TEST MODE: Simulate video loading failure if enabled
-            if self._test_video_failure_mode and self._test_failure_type == 'load':
-                self.logger.warning(f"[VIDEO-TEST-MODE] Simulating video load failure")
-                raise FileNotFoundError(f"Test mode: Simulated video load failure")
-            elif self._test_video_failure_mode and self._test_failure_type == 'codec':
-                self.logger.warning(f"[VIDEO-TEST-MODE] Simulating codec error")
-                raise ValueError(f"Test mode: Unsupported video codec")
-            
-            # Load video with detailed error handling
-            try:
-                video = Video(video_path)
-                self.logger.debug(f"[VIDEO-LOAD] Successfully loaded video: {os.path.basename(video_path)}")
-                # Set volume: use VIDEO_VOLUME (0.0-1.0), or 0.0 if audio disabled
-                if self.config.get('AUDIO_ENABLED', True):
-                    volume = float(self.config.get('VIDEO_VOLUME', 0.0))
-                else:
-                    volume = 0.0
-                video.set_volume(volume)
-            except FileNotFoundError:
-                self.logger.error(f"[VIDEO-LOAD-ERROR] Video file not found: {video_path}")
-                return False  # Controller advances immediately via _schedule_advancement_on_main_thread
-            except Exception as e:
-                self.logger.error(f"[VIDEO-LOAD-ERROR] Failed to load video: {os.path.basename(video_path)} ({type(e).__name__}: {e})")
-                return False  # Controller advances immediately via _schedule_advancement_on_main_thread
-            
-            # Store video metadata for overlay positioning
-            if video_metadata:
-                self.current_video_metadata = {
-                    'width': video_metadata.get('width', self.screen_width),
-                    'height': video_metadata.get('height', self.screen_height),
-                    'path': video_path
-                }
-                self.logger.debug(f"[VIDEO-METADATA] Stored video dimensions from metadata: {self.current_video_metadata['width']}x{self.current_video_metadata['height']}")
-            else:
-                # Fallback if no metadata provided
-                self.current_video_metadata = {
-                    'width': self.screen_width,
-                    'height': self.screen_height,
-                    'path': video_path
-                }
-                self.logger.warning(f"[VIDEO-METADATA] No video metadata provided, using screen dimensions as fallback")
-            
-            # Resize video for screen
+
+            if self._test_video_failure_mode and self._test_failure_type in ('load', 'codec'):
+                self.logger.warning("[VIDEO-TEST-MODE] Simulating video load failure")
+                raise ValueError(f"Test mode: simulated {self._test_failure_type} failure")
+
+            video = Video(video_path)
+            volume = float(self.config.get('VIDEO_VOLUME', 0.0)) if self.config.get('AUDIO_ENABLED', True) else 0.0
+            video.set_volume(volume)
+
+            meta = video_metadata or {}
+            self.current_video_metadata = {'width': meta.get('width', self.screen_width),
+                                           'height': meta.get('height', self.screen_height),
+                                           'path': video_path}
             video_pos = self._resize_video_for_screen(video)
 
-            start_time = time.time()
-            self.video_playing = True
-            self.current_video = video
-            
-            # Calculate actual video duration for countdown
-            # pyvidplayer2 Video object has duration property
+            # Short clips loop until half the maximum; longer ones play up to the maximum.
+            half_max = max_duration / 2
             try:
-                video_duration = video.duration if hasattr(video, 'duration') and video.duration else max_duration
-                # If video is shorter than half max_duration, it will loop until half_max is reached
-                half_max = max_duration / 2
-                should_loop = video_duration < half_max
-                if should_loop:
-                    slide_timer = int(half_max)
-                    self.logger.debug(f"[VIDEO-COUNTDOWN] Video duration: {video_duration:.1f}s < half_max: {half_max:.1f}s — will loop. slide_timer: {slide_timer}s")
-                else:
-                    slide_timer = min(int(video_duration), max_duration)
-                    self.logger.debug(f"[VIDEO-COUNTDOWN] Video duration: {video_duration:.1f}s, max_duration: {max_duration}s, using slide_timer: {slide_timer}s")
-            except Exception as e:
-                self.logger.warning(f"[VIDEO-COUNTDOWN] Could not get video duration: {e}, using max_duration: {max_duration}s")
-                slide_timer = max_duration
-                should_loop = False
-                half_max = max_duration / 2
-            
-            # Video is now ready - notify controller to start timer
-            if hasattr(self, 'controller') and self.controller and hasattr(self.controller, 'current_slide'):
-                if hasattr(self.controller, 'start_video_timer'):
-                    self.logger.debug(f"[VIDEO-READY] Video setup complete - notifying controller to start timer")
-                    self.controller.start_video_timer(self.controller.current_slide)
-                else:
-                    self.logger.warning(f"[VIDEO-READY] Controller has no start_video_timer method")
-            else:
-                self.logger.warning(f"[VIDEO-READY] No controller available to start timer")
-            
-            # Normal video playback loop
-            while self.running and self.video_playing and (time.time() - start_time) < (half_max if should_loop else max_duration):
-                # Check if slideshow is paused
-                if hasattr(self, 'controller') and self.controller and self.controller.is_paused:
-                    self.logger.debug(f"[VIDEO-PAUSE] Video paused by slideshow controller")
-                    
-                    # Pause the video
-                    pause_success = self.pause_video()
-                    if pause_success:
-                        self.logger.debug(f"[VIDEO-PAUSE] Video successfully paused")
-                    else:
-                        self.logger.warning(f"[VIDEO-PAUSE] Failed to pause video")
-                    
-                    # Show pause overlay
-                    self.show_stopped_overlay()
-                    
-                    # Wait while paused
-                    paused_start_time = time.time()
-                    while (self.running and self.video_playing and 
-                           hasattr(self, 'controller') and self.controller and self.controller.is_paused):
-                        pygame.time.wait(50)
-                        
-                        # Handle events while paused
-                        for event in pygame.event.get():
-                            if event.type == pygame.QUIT:
-                                self.running = False
-                                self.video_playing = False
-                                video.close()
-                                return False
-                            elif event.type == pygame.KEYDOWN:
-                                if event.key == pygame.K_ESCAPE:
-                                    self.running = False
-                                    self.video_playing = False
-                                    video.close()
-                                    return False
-                                elif event.key == pygame.K_SPACE:
-                                    # Explicitly toggle pause so controller state updates
-                                    if hasattr(self, 'controller') and self.controller:
-                                        self.controller.toggle_pause()
-                                    # Break inner event processing; loop condition will re-check is_paused
-                                    break
-                                elif event.key in [pygame.K_RIGHT, pygame.K_n]:
-                                    # Navigate while paused
-                                    self.video_playing = False
-                                    video.close()
-                                    if hasattr(self, 'controller') and self.controller:
-                                        self.controller.next_photo()
-                                    return True
-                                elif event.key in [pygame.K_LEFT, pygame.K_b]:
-                                    # Navigate while paused
-                                    self.video_playing = False
-                                    video.close()
-                                    if hasattr(self, 'controller') and self.controller:
-                                        self.controller.previous_photo()
-                                    return True
-                    
-                    # Resume video when unpaused
-                    resume_success = self.resume_video()
-                    if resume_success:
-                        self.logger.debug(f"[VIDEO-RESUME] Video successfully resumed")
-                    else:
-                        self.logger.warning(f"[VIDEO-RESUME] Failed to resume video")
-                    
-                    # Adjust timing for pause duration
-                    paused_duration = time.time() - paused_start_time
-                    start_time += paused_duration
-                    self.logger.debug(f"[VIDEO-RESUME] Adjusted timing after {paused_duration:.1f}s pause")
-                    continue
-                # Handle events
-                for event in pygame.event.get():
-                    if event.type == pygame.QUIT:
-                        self.running = False
-                        self.video_playing = False
-                        video.close()
-                        return False
-                    elif event.type == pygame.KEYDOWN:
-                        if event.key == pygame.K_ESCAPE:
-                            self.running = False
-                            self.video_playing = False
-                            video.close()
-                            return False
-                        elif event.key == pygame.K_SPACE:
-                            # Pause/Resume video - let controller handle this
-                            if hasattr(self, 'controller') and self.controller:
-                                self.controller.toggle_pause()
-                            # Continue playing video if not paused
-                            continue
-                        elif event.key in [pygame.K_RIGHT, pygame.K_n]:
-                            # Next/Skip video
-                            self.video_playing = False
-                            video.close()
-                            # Trigger navigation via controller if available
-                            if hasattr(self, 'controller') and self.controller:
-                                self.controller.next_photo()
-                            return True
-                        elif event.key in [pygame.K_LEFT, pygame.K_b]:
-                            # Previous
-                            self.video_playing = False
-                            video.close()
-                            # Trigger navigation via controller if available
-                            if hasattr(self, 'controller') and self.controller:
-                                self.controller.previous_photo()
-                            return True
-                        elif event.key == pygame.K_p:
-                            # Pause/Resume
-                            if hasattr(self, 'controller') and self.controller:
-                                self.controller.toggle_pause()
-                            # Continue playing video if not paused
-                            continue
-                
-                # Check if video is still playing
-                if not video.active:
-                    if should_loop and (time.time() - start_time) < half_max:
-                        self.logger.debug(f"[VIDEO-LOOP] Video ended, looping (elapsed: {time.time() - start_time:.1f}s < half_max: {half_max:.1f}s)")
-                        video.restart()
-                    else:
-                        self.logger.debug("Video ended naturally")
-                        break
-                
-                # Clear screen and draw video frame
-                self.screen.fill(self.BLACK)
-                video.draw(self.screen, video_pos)
-                
-                # Add video overlays with accurate slide timer countdown
-                elapsed_time = time.time() - start_time
-                remaining_time = max(0, int(slide_timer - elapsed_time))
-                self._add_video_overlays(video_path, remaining_time, self.current_video_overlays)
-                
-                # Update display to show video frame
-                pygame.display.flip()
-                self.clock.tick(30)
-            
-            # Clean up after video playback
-            self.video_playing = False
-            if self.current_video:
-                self.current_video.close()
-            self.current_video = None
-            
-            # Call completion callback if provided
-            if completion_callback:
-                completion_callback()
-            
+                duration = video.duration if getattr(video, 'duration', None) else max_duration
+            except Exception:
+                duration = max_duration
+            should_loop = duration < half_max
+            slide_timer = int(half_max) if should_loop else min(int(duration), int(max_duration))
+
+            self._video = {
+                'video': video, 'pos': video_pos, 'path': video_path, 'callback': completion_callback,
+                'start': time.time(), 'limit': half_max if should_loop else max_duration,
+                'loop': should_loop, 'slide_timer': slide_timer, 'paused_at': None,
+            }
+            self.current_video = video
+            self.video_playing = True
+            video = None                                       # now owned by self._video
             return True
-            
+
         except Exception as e:
-            self.logger.error(f"[VIDEO-PLAYBACK-ERROR] Error during video playback")
-            self.logger.error(f"[VIDEO-PLAYBACK-ERROR] Video: {os.path.basename(video_path)}")
-            self.logger.error(f"[VIDEO-PLAYBACK-ERROR] Error: {str(e)}")
-            import traceback
-            self.logger.error(f"[VIDEO-PLAYBACK-ERROR] Traceback: {traceback.format_exc()}")
-            
-            # Clean up state properly
-            self.video_playing = False
-            if self.current_video:
+            self.logger.error(f"[VIDEO-LOAD-ERROR] {os.path.basename(video_path)}: {type(e).__name__}: {e}")
+            if video is not None:                              # opened but never started: don't leak it
                 try:
-                    self.current_video.close()
+                    video.close()
                 except Exception:
                     pass
             self.current_video = None
-            
-            # Reset countdown state to prevent surface errors
-            self._reset_countdown_state()
-            
-            # Show error message
-            self._display_video_error_message(f"Video playback failed: {os.path.basename(video_path)}")
-            
+            self.video_playing = False
+            self._video = None
             return False
-    
+
+    def tick_video(self) -> bool:
+        """Advance the playing video by one frame. MAIN THREAD ONLY; call every loop iteration.
+
+        Handles pause/resume (driven by controller.is_paused), looping, the time limit and the
+        natural end. Returns True while a video slide is active.
+        """
+        v = self._video
+        if not v:
+            return False
+        try:
+            now = time.time()
+            paused = bool(getattr(getattr(self, 'controller', None), 'is_paused', False))
+            if paused:
+                if v['paused_at'] is None:
+                    v['paused_at'] = now
+                    self.pause_video()
+                return True
+            if v['paused_at'] is not None:
+                self.resume_video()
+                v['start'] += now - v['paused_at']             # paused time doesn't count
+                v['paused_at'] = None
+
+            elapsed = now - v['start']
+            video = v['video']
+            if elapsed >= v['limit']:
+                self._finish_video()
+                return True
+            if not video.active:
+                if v['loop']:
+                    video.restart()
+                else:
+                    self._finish_video()
+                    return True
+
+            self.screen.fill(self.BLACK)
+            video.draw(self.screen, v['pos'])
+            self._add_video_overlays(v['path'], max(0, int(v['slide_timer'] - elapsed)), self.current_video_overlays)
+            pygame.display.flip()
+            return True
+        except Exception as e:
+            self.logger.error(f"[VIDEO-PLAYBACK-ERROR] {os.path.basename(v['path'])}: {e}", exc_info=True)
+            self._finish_video()                               # move on rather than stall on a bad video
+            return True
+
+    def _finish_video(self) -> None:
+        """The video ended on its own: release it, then tell the controller to advance."""
+        callback = self._video['callback'] if self._video else None
+        self._end_video()
+        if callback:
+            try:
+                callback()
+            except Exception as e:
+                self.logger.error(f"[VIDEO] Completion callback failed: {e}")
+
+    def _end_video(self) -> None:
+        """Stop and release the current video (if any) WITHOUT calling its completion callback."""
+        video, self._video = (self._video or {}).get('video'), None
+        video = video or self.current_video
+        self.video_playing = False
+        self.current_video = None
+        if video is not None:
+            try:
+                video.close()
+            except Exception:
+                pass
+
     def _resize_video_for_screen(self, video):
         """Resize video to fit screen while maintaining aspect ratio."""
         vw, vh = video.original_size
@@ -1029,26 +802,11 @@ class PygameDisplayManager:
             max_duration = self.config.get('VIDEO_MAX_TIMER', 15)
         return self.play_video(video_path, max_duration, completion_callback, overlays, video_metadata)
     
-    def pause_video(self) -> None:
-        """Pause video playback."""
-        if self.current_video and self.video_playing:
-            self.current_video.pause()
-            self.logger.debug("Video paused")
-    
-    def resume_video(self) -> None:
-        """Resume video playback."""
-        if self.current_video and self.video_playing:
-            self.current_video.resume()
-            self.logger.debug("Video resumed")
-    
     def stop_video(self) -> None:
-        """Stop video playback."""
-        if self.current_video:
-            self.current_video.close()
-            self.current_video = None
-        self.video_playing = False
+        """Stop video playback (no completion callback)."""
+        self._end_video()
         self.logger.debug("Video stopped")
-    
+
     def pause_video(self) -> bool:
         """Synchronously pause the currently playing video.
         
@@ -1272,6 +1030,7 @@ class PygameDisplayManager:
         with self._surface_lock:
             if self.screen and pygame.display.get_surface():
                 try:
+                    self._end_video()
                     self._reset_countdown_state()
                     self.screen.fill(self.BLACK)
                     pygame.display.flip()
