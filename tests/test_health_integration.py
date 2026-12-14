@@ -33,6 +33,7 @@ if HAVE_DEPS:
     from pygame_display_manager import PygameDisplayManager
     from photo_manager import PhotoManager
     from slideshow_controller import SlideshowController, TriggerType, Direction
+    from remote_server import RemoteServer
 
 
 def make_photo(folder: Path, name: str, portrait=False):
@@ -679,6 +680,181 @@ class ControllerHealthIntegrationTests(unittest.TestCase):
                 self.assertFalse(cfg._validate_config_value(key, v), (key, v))
         for key in cases:
             self.assertIn(key, SlideshowConfig.DEFAULT_CONFIG)
+
+
+@unittest.skipUnless(HAVE_DEPS, "pygame/Pillow not installed")
+class HealthLifecycleTests(unittest.TestCase):
+    """Deterministic end-to-end lifecycle: one fake clock, scripted selection, real controller,
+    display, PhotoManager and RemoteServer."""
+    _H = ControllerHealthIntegrationTests.__dict__
+    setUpClass = classmethod(_H["setUpClass"].__func__)
+    tearDownClass = classmethod(_H["tearDownClass"].__func__)
+    build = _H["build"]
+    cleanup = _H["cleanup"]
+    good = _H["good"]
+    bad = _H["bad"]
+    rows = _H["rows"]
+    del _H
+
+    TOKEN = "t" * 32
+    BAD = ("garbage-1", "deleted-2")
+
+    def setUp(self):
+        def gone(d):
+            p = make_photo(d, "deleted.jpg")
+            os.remove(p["path"])
+            return dict(p, uuid=self.BAD[1])
+
+        photos = [(lambda d, i=i: dict(make_photo(d, f"good{i}.jpg"), uuid=f"good-{i}")) for i in range(4)]
+        photos.append(lambda d: dict(make_garbage(d, "garbage.jpg"), uuid=self.BAD[0]))
+        photos.append(gone)
+        self.build(photos)
+        self.pm.played_log.flush(2.0)
+        self.c._stats_clock = lambda: self.now[0]       # the 30 s stats cache follows the fake clock
+        self.c._prefetch_upcoming_content = lambda: None   # selection happens on demand: no lookahead
+        self.script = []
+        orig = self.pm.get_random_photo_index
+        by_uuid = {p["uuid"]: i for i, p in enumerate(self.pm.photos_cache)}
+
+        def select():
+            if self.script:
+                return by_uuid[self.script.pop(0)]
+            return orig()
+        patcher = mock.patch.object(self.pm, "get_random_photo_index", side_effect=select)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.shown = []
+        real_display = self.display.display_photo
+
+        def spy(photo, *a, **kw):
+            ok = real_display(photo, *a, **kw)
+            self.shown.append((photo["uuid"], ok))
+            return ok
+        self.display.display_photo = spy
+        self.srv = RemoteServer(self.c.submit_command, lambda: {}, self.TOKEN, "127.0.0.1", 0,
+                                stats=self.c.get_stats)
+        self.assertTrue(self.srv.start())
+        self.addCleanup(self.srv.stop)
+
+    def api_stats(self):
+        import urllib.request
+        req = urllib.request.Request(f"http://127.0.0.1:{self.srv.bound_port}/api/stats",
+                                     headers={"X-Token": self.TOKEN})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return json.loads(r.read())
+
+    def advance_one(self):
+        """One advance; the fake clock moves between slides. The show must keep moving."""
+        self.now[0] += 400
+        before = self.c.current_slide
+        self.assertTrue(self.c.advance_slideshow(TriggerType.KEY_NEXT, Direction.NEXT))
+        self.assertIsNot(self.c.current_slide, before)
+        for photo in self.c.current_slide["photos"]:
+            self.assertNotIn(photo["uuid"], self.BAD)      # no failed slide stays current
+
+    def round(self):
+        """Each bad photo fails once, each followed by a good photo (the skip loop's next pick)."""
+        self.script += [self.BAD[0], "good-0", self.BAD[1], "good-1"]
+        self.advance_one()
+        self.advance_one()
+        self.assertEqual(self.script, [])
+
+    def check_stats(self, quarantined, locked):
+        health = self.pm.photo_health
+        self.assertEqual(health.counts(), {"quarantined": quarantined, "locked": locked})
+        for st in (self.c.get_stats(), self.api_stats()):
+            self.assertEqual(len(st["quarantined"]), quarantined)
+            self.assertEqual(len(st["locked"]), locked)
+            self.assertEqual(len(st["failing"]), len(health.problems()["failing"]))
+            self.assertEqual(st["library"], 6)
+
+    def run_real_selection(self, n):
+        """n slides through the real selector (script empty); returns uuids that were attempted."""
+        start = len(self.shown)
+        for _ in range(n):
+            self.now[0] += 400
+            self.assertTrue(self.c.advance_slideshow(TriggerType.KEY_NEXT, Direction.NEXT))
+        return [u for u, _ in self.shown[start:]]
+
+    def test_quarantine_retry_lock_lifecycle(self):
+        health = self.pm.photo_health
+        self.check_stats(0, 0)
+        for n in range(3):
+            self.round()
+            self.check_stats(*((0, 0) if n < 2 else (2, 0)))
+            if n == 0:
+                self.assertEqual(len(health.problems()["failing"]), 2)
+                self.assertEqual(len(self.api_stats()["failing"]), 2)
+        for u in self.BAD:
+            self.assertTrue(health.is_excluded(u))
+            self.assertTrue(self.pm.is_excluded(u))
+        # Quarantined photos are never selected, through the real selector, for many cycles.
+        attempted = self.run_real_selection(30)
+        self.assertFalse(set(attempted) & set(self.BAD), attempted)
+        self.check_stats(2, 0)
+
+        # +7 days: both are on probation and back in rotation.
+        self.now[0] += 7 * DAYS + 1
+        self.assertEqual(len(health.due_for_retry()), 2)
+        self.check_stats(0, 0)                      # no longer excluded, so not "quarantined" now
+        self.pm.reinstate_due(min_interval=0)
+        self.assertTrue({i for i, p in enumerate(self.pm.photos_cache) if p["uuid"] in self.BAD}
+                        <= set(self.pm._bag))
+        for _ in range(3):
+            self.round()
+        for u in self.BAD:
+            self.assertEqual(health._states[u]["status"], "locked")
+        self.check_stats(0, 2)
+        attempted = self.run_real_selection(30)
+        self.assertFalse(set(attempted) & set(self.BAD), attempted)
+
+        # Unlock through the controller command path: back in rotation, once, within a cycle.
+        self.c.submit_command("unlock", self.BAD[0])
+        self.assertEqual(self.c.process_pending_commands(), 1)
+        self.check_stats(0, 1)
+        self.assertFalse(health.is_excluded(self.BAD[0]))
+        idx = next(i for i, p in enumerate(self.pm.photos_cache) if p["uuid"] == self.BAD[0])
+        self.assertEqual(self.pm._bag.count(idx), 1)
+        attempted = self.run_real_selection(len(self.pm.photos_cache) + 2)
+        self.assertIn(self.BAD[0], attempted)
+        self.assertNotIn(self.BAD[1], attempted)
+        self.check_stats(*(lambda c: (c["quarantined"], c["locked"]))(health.counts()))
+
+    def test_outage_does_not_quarantine(self):
+        health = self.pm.photo_health
+        with mock.patch.object(self.display, "display_photo", return_value=False):
+            for _ in range(50):
+                self.now[0] += 400
+                self.c.advance_slideshow(TriggerType.KEY_NEXT, Direction.NEXT)
+        problems = health.problems()
+        self.assertEqual((problems["quarantined"], problems["locked"]), ([], []))
+        self.assertEqual(health.counts(), {"quarantined": 0, "locked": 0})
+        self.assertLessEqual(len(self.rows("outcome!='shown'")), 12)
+        # Recovery: the show resumes and nothing is blocked.
+        self.script += ["good-0", "good-1", "good-2"]
+        for _ in range(3):
+            self.advance_one()
+        self.assertEqual(health.counts(), {"quarantined": 0, "locked": 0})
+        self.assertEqual(health.problems()["quarantined"], [])
+
+    def test_recent_shuffle_end_to_end(self):
+        from datetime import datetime, timedelta
+        now = datetime(2026, 6, 1, 12, 0)
+        self.pm._now = lambda: now
+        cache = self.pm.photos_cache
+        for i, p in enumerate(cache):
+            p["date_taken"] = now - timedelta(days=(2 if i < 2 else 400 + i))
+        self.pm._bag = []
+        counts = {}
+        cycles = 12
+        for _ in range(cycles):
+            for _ in range(len(cache) + 4):          # one bag cycle: 4 + 2 * 3 = 10 entries
+                idx = self.pm.get_random_photo_index()
+                u = cache[idx]["uuid"]
+                counts[u] = counts.get(u, 0) + 1
+        recent = sum(counts.get(cache[i]["uuid"], 0) for i in range(2)) / 2
+        older = sum(counts.get(cache[i]["uuid"], 0) for i in range(2, 4)) / 2
+        self.assertAlmostEqual(recent / older, 3.0, delta=0.5)
 
 
 if __name__ == "__main__":

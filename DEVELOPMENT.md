@@ -22,6 +22,8 @@ How to work on the Photo Slideshow. For installing and using it, see `README.md`
 | `blocklist.py` | "Never show again" list (persistent, atomic, undoable) |
 | `schedule.py` | Night sleep window (`23:00`-`07:00`, overnight aware) |
 | `health.py` | Heartbeat file and stall detection |
+| `played_log.py` | SQLite play history and per-photo health state (best effort; its errors never reach the show) |
+| `photo_health.py` | Strike, quarantine and lock rules on top of the played log; answers "is this photo excluded?" |
 | `remote_server.py` | Optional phone control page + JSON API (off by default) |
 | `location_service.py` | Reverse geocoding with backoff |
 | `voice_*.py` | Voice commands. **On hold** (not working on this hardware; see backlog) |
@@ -52,13 +54,51 @@ To add a setting: add it to `DEFAULT_CONFIG` (+ validation), add it to the schem
 | `REMOTE_CONTROL_ENABLED` | false | Serve the phone remote (restart needed) |
 | `REMOTE_CONTROL_PORT` / `_BIND` | 8765 / 0.0.0.0 | Use `127.0.0.1` to keep it on this Mac |
 | `STALL_RECOVERY_ENABLED` | true | Force a new slide if the show stops advancing |
+| `PLAYED_LOG_ENABLED` | true | Keep the play history database (off: health runs in memory only) |
+| `PLAYED_LOG_RETENTION_DAYS` | 365 | Play rows older than this are pruned at startup (30-3650) |
+| `QUARANTINE_AFTER_FAILURES` | 3 | Strikes before a photo is quarantined (1-10) |
+| `QUARANTINE_RETRY_DAYS` | 7 | How long a quarantined photo is left out before one more chance (1-90) |
+| `RECENT_SHUFFLE_ENABLED` | true | Recent photos appear more often (needs `SMART_SHUFFLE`) |
+| `RECENT_SHUFFLE_DAYS` | 30 | "Recent" = capture date within this many days (1-365) |
+| `RECENT_SHUFFLE_WEIGHT` | 3 | Copies of a recent photo per shuffle cycle (1-10; 1 = off) |
 | `log_level` | INFO | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
 
 ## Controls
 
-`Space` pause/resume, `Left`/`Right` back/next, `X` never show this photo again (all photos on the slide), `U` undo the last never-show, `Shift` filename overlay, `Esc` quit. Any key or the remote wakes a sleeping frame.
+`Space` pause/resume, `Left`/`Right` back/next, `X` never show this photo again (all photos on the slide), `U` undo the last never-show, `Shift` filename overlay, `H` library health overlay, `Esc` quit. Any key or the remote wakes a sleeping frame.
 
 The block list is `~/.photo_slideshow_blocklist.json` (UUIDs only; nothing is changed in the Photos library). Delete an entry or the file to show a photo again.
+
+## Played log and photo health
+
+`played_log.py` writes `~/.photo_slideshow_played.db` (in the cache directory) from one background thread; a full queue drops the write rather than slow the show, and any database trouble turns the log into a no-op. A file that is not a valid database is moved aside (with its `-wal`/`-shm` files) and recreated.
+
+- **`plays`**: `id, uuid, filename, ts, kind` (`photo`/`pair`/`video`), `outcome` (`shown`, a failure reason, or a neutral reason), `error`, `seconds` (how long it stayed up, capped at one hour, filled in when the next slide replaces it). Rows older than `PLAYED_LOG_RETENTION_DAYS` are pruned at startup.
+- **`photo_state`**: one row per photo, `uuid` primary key: `filename, first_seen, last_shown, show_count, fail_streak, total_fails, episodes, status` (`ok`/`quarantined`/`locked`), `quarantined_at, last_error, last_reason, last_strike_ts`. Never pruned.
+
+### Health rules
+- A failed display (`load_failed`, `file_missing`, `export_failed`, `unsupported`, ...) is a **strike**. A shown photo clears its streak, status and episodes.
+- **3 strikes in a row** (`QUARANTINE_AFTER_FAILURES`) quarantine the photo: it is never selected for `QUARANTINE_RETRY_DAYS` (7). After that it is back on probation (selectable and re-added to the shuffle bag); **3 more strikes lock it** until someone unlocks it; one success clears it.
+- Not strikes: `memory`, `shutdown`, `transient` (I/O errors, a vanished `/Volumes` mount), `test`, `display_error`. Strikes on the same photo are at least 5 minutes apart.
+- **Outage guard:** 3 distinct photos failing one after another with no success in between look like an outage (disk gone, no memory), so further failures are not struck and the provisional strikes of that run are rolled back.
+- **Latency, in plain words:** a failure happens only when the photo comes up, so a normal photo needs about 3 shuffle cycles (3 appearances) to be quarantined; recent photos (several copies per cycle) get there sooner. Locking takes about 3 more cycles after the 7-day retry. Failed slides are skipped immediately; if everything fails in a row the controller retries after 5, 15, 60, then every 300 s.
+
+### Dashboard
+- The remote page has a library-health section fed by `GET /api/stats` (token required; only served when the app supplies stats): library size, shown today / 7 days / total, never shown, top shown, failures by reason, and the quarantined, failing, locked and blocked lists (capped at 200). `unlock` and `unblock_id` are commands that carry a photo id (`[A-Za-z0-9-]`, up to 64 chars) and run on the main thread, which also puts the photo back into the bag.
+- Key **`h`** shows a read-only health summary on the frame for 15 s (press again to dismiss). It also works over a video.
+
+### Recent shuffle
+Applies only to the Smart Shuffle bag (`SMART_SHUFFLE` on). Photos whose **capture date** is within `RECENT_SHUFFLE_DAYS` get `RECENT_SHUFFLE_WEIGHT` copies in each cycle (shuffled in with the rest; a repeat right after itself is avoided), so they show about 3x as often. It takes effect when the next cycle's bag is built, not mid-cycle. Photos without a date count as not recent.
+
+### Accepted gaps
+- Rows for photos deleted from the library stay in the database (orphans).
+- Failures during video playback after it started are not counted; only a clip that fails to start is.
+- A photo's first failure inside an outage is not recorded (outage guard).
+- 4 or more adjacent bad photos, or bad photos alternating with each other, look like an outage and are not struck.
+- Failure rows exist only for strikes plus rate-limited rows (one per reason per 5 min) for neutral reasons; unlock/unblock leave no row.
+- `never_shown` is an approximation (library minus photos the health state has seen shown; it restarts from zero if the log is disabled or reset).
+- The stats numbers are cached for 30 s.
+- The app does not install the frame's watchdog LaunchAgent; use `scripts/install_watchdog.sh --load`.
 
 ## Remote control (optional)
 
@@ -69,15 +109,16 @@ Set `REMOTE_CONTROL_ENABLED` and restart. The URL, including a secret token, is 
 - The app writes `~/.photo_slideshow_health.json` about every 10 s.
 - If no slide is shown for `2 x slide time + 60 s` while playing, the controller logs an error and forces an advance (`STALL_RECOVERY_ENABLED`).
 - `scripts/install_watchdog.sh --load` installs a LaunchAgent that restarts the app if the heartbeat goes stale or the process is gone (`scripts/watchdog.sh`).
+- `scripts/watchdog.sh` can be dry-run for tests: `WATCHDOG_DRY_RUN=1` prints `OK` or `RESTART` and touches nothing; `WATCHDOG_PGREP_PATTERN` (default `main_pygame.py`) is what it looks for, and `WATCHDOG_LOG` redirects its log.
 - The log is `~/.photo_slideshow.log` (rotating, 5 MB x 3).
 
 ## Testing
 
 ```bash
-venv/bin/python -W ignore -m unittest discover -s tests      # ~160 tests, about 15 seconds
+venv/bin/python -W ignore -m unittest discover -s tests      # ~340 tests, about 30 seconds
 ```
 
-- **Unit tests** cover each module. **`tests/test_integration_headless.py`** drives the real controller + pygame display + photo manager against generated JPEGs using SDL's dummy drivers (no screen, Photos library or network): navigation, history, pause/resume, timer expiry, block list, sleep, commands.
+- **Unit tests** cover each module. **`tests/test_integration_headless.py`** drives the real controller + pygame display + photo manager against generated JPEGs using SDL's dummy drivers (no screen, Photos library or network): navigation, history, pause/resume, timer expiry, block list, sleep, commands. **`tests/test_health_integration.py`** adds the health lifecycle end to end (fake clock, scripted selection, real `/api/stats`).
 - **Real-app smoke test:** `scripts/smoke_app.sh [seconds] [slide_timer]` runs the actual app for 45 s with a **5 s slide timer** on an **isolated copy of the config and log directory** (`PHOTO_SLIDESHOW_CONFIG_DIR`, `PHOTO_SLIDESHOW_LOG_DIR`), so the live config and its 90 s timer are never touched. It needs the Photos library and kills any running `main_pygame.py`, so don't run it while the frame is in use.
 - **Test timer rule:** when running the app or an integration test, always use a **5 second** slide timer, never the live 90 s.
 - Use env overrides (`PHOTO_SLIDESHOW_BASE_DIR`, `_CONFIG_DIR`, `_CACHE_DIR`, `_LOG_DIR`) or `PathConfig.create_for_testing(tmp)` to keep tests out of `$HOME`.
