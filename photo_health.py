@@ -1,0 +1,166 @@
+"""Per-photo health: strike counting, quarantine and lock rules.
+
+A photo that fails to load ``strikes`` times is quarantined for ``retry_days``; after that it
+is on probation (allowed again, still marked quarantined). A success clears it; failing
+``strikes`` more times locks it until someone unlocks it. State is persisted through
+PlayedLog (best effort; log errors never propagate).
+"""
+import logging
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+from played_log import STATE_COLUMNS
+
+STATUS_OK, STATUS_QUARANTINED, STATUS_LOCKED = "ok", "quarantined", "locked"
+DAY = 86400.0
+# Reasons that say nothing about the photo itself: never a strike, never part of an outage run.
+NEUTRAL_REASONS = frozenset({"memory", "shutdown", "transient", "test", "display_error"})
+
+
+class PhotoHealth:
+    def __init__(self, log=None, strikes: int = 3, retry_days: float = 7,
+                 strike_cooldown_s: float = 300, outage_attempts: int = 3,
+                 clock: Callable[[], float] = time.time):
+        self.log = log
+        self.strikes = max(1, int(strikes))
+        self.retry_days = retry_days
+        self.strike_cooldown_s = strike_cooldown_s
+        self.outage_attempts = outage_attempts
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._consec_failed = 0     # failed slide attempts since the last success (any photo)
+        self.logger = logging.getLogger(__name__)
+        self._states: Dict[str, Dict[str, Any]] = {}
+        if log is not None:
+            try:
+                for uuid, st in (log.load_states() or {}).items():
+                    row = {k: st.get(k) for k in STATE_COLUMNS}
+                    row["uuid"] = uuid
+                    for k in ("show_count", "fail_streak", "total_fails", "episodes"):
+                        row[k] = row[k] or 0
+                    row["status"] = row["status"] or STATUS_OK
+                    self._states[uuid] = row
+            except Exception as e:
+                self.logger.warning(f"Could not load photo health state: {e}")
+
+    # ---- recording -------------------------------------------------------------------------
+    def note_success(self, uuid: str, filename: str) -> None:
+        if not uuid:
+            return
+        with self._lock:
+            now = self._clock()
+            self._consec_failed = 0
+            st = self._state(uuid, filename)
+            st.update(status=STATUS_OK, fail_streak=0, episodes=0, quarantined_at=None,
+                      show_count=(st["show_count"] or 0) + 1, last_shown=now)
+            self._save(st)
+
+    def note_failure(self, uuid: str, filename: str, reason: str, error: str = "") -> str:
+        if not uuid:
+            return STATUS_OK
+        with self._lock:
+            if reason in NEUTRAL_REASONS:
+                st = self._states.get(uuid)
+                return st["status"] if st else STATUS_OK
+            now = self._clock()
+            in_outage = self._consec_failed >= self.outage_attempts
+            self._consec_failed += 1
+            st = self._state(uuid, filename)
+            st["total_fails"] = (st["total_fails"] or 0) + 1
+            st["last_error"], st["last_reason"] = error, reason
+            last = st["last_strike_ts"]
+            cooled = last is None or now - last >= self.strike_cooldown_s
+            if in_outage or not cooled:
+                return st["status"]
+            st["last_strike_ts"] = now
+            st["fail_streak"] = (st["fail_streak"] or 0) + 1
+            if st["fail_streak"] >= self.strikes:
+                st["fail_streak"] = 0
+                if (st["episodes"] or 0) >= 1:
+                    st["status"] = STATUS_LOCKED
+                else:
+                    st["status"] = STATUS_QUARANTINED
+                    st["quarantined_at"] = now
+                    st["episodes"] = 1
+            self._save(st)
+            return st["status"]
+
+    # ---- queries ---------------------------------------------------------------------------
+    def is_excluded(self, uuid: Optional[str]) -> bool:
+        if not uuid:
+            return False
+        with self._lock:
+            return self._excluded(self._states.get(uuid), self._clock())
+
+    def due_for_retry(self) -> List[str]:
+        """Quarantined photos whose retry time has passed (on probation)."""
+        with self._lock:
+            now = self._clock()
+            return [u for u, st in self._states.items()
+                    if st["status"] == STATUS_QUARANTINED and not self._excluded(st, now)]
+
+    def unlock(self, uuid: str) -> bool:
+        with self._lock:
+            st = self._states.get(uuid)
+            if not st or st["status"] == STATUS_OK:
+                return False
+            st.update(status=STATUS_OK, fail_streak=0, episodes=0, quarantined_at=None)
+            self._save(st)
+            return True
+
+    def problems(self) -> Dict[str, List[Dict[str, Any]]]:
+        out: Dict[str, List[Dict[str, Any]]] = {"quarantined": [], "failing": [], "locked": []}
+        with self._lock:
+            now = self._clock()
+            for st in self._states.values():
+                if st["status"] == STATUS_LOCKED:
+                    key, since, retry = "locked", st["quarantined_at"], None
+                elif st["status"] == STATUS_QUARANTINED and self._excluded(st, now):
+                    key, since = "quarantined", st["quarantined_at"]
+                    retry = since + self.retry_days * DAY
+                elif (st["fail_streak"] or 0) >= 1:
+                    key, since, retry = "failing", st["last_strike_ts"], None
+                else:
+                    continue
+                out[key].append({"uuid": st["uuid"], "filename": st["filename"],
+                                 "reason": st["last_reason"], "error": st["last_error"],
+                                 "since": since, "retry_at": retry})
+        return out
+
+    def counts(self) -> Dict[str, int]:
+        with self._lock:
+            now = self._clock()
+            q = sum(1 for s in self._states.values()
+                    if s["status"] == STATUS_QUARANTINED and self._excluded(s, now))
+            n_locked = sum(1 for s in self._states.values() if s["status"] == STATUS_LOCKED)
+            return {"quarantined": q, "locked": n_locked}
+
+    # ---- internals -------------------------------------------------------------------------
+    def _excluded(self, st: Optional[Dict[str, Any]], now: float) -> bool:
+        if not st:
+            return False
+        if st["status"] == STATUS_LOCKED:
+            return True
+        if st["status"] == STATUS_QUARANTINED:
+            return now < (st["quarantined_at"] or 0) + self.retry_days * DAY
+        return False
+
+    def _state(self, uuid: str, filename: str) -> Dict[str, Any]:
+        st = self._states.get(uuid)
+        if st is None:
+            st = {k: None for k in STATE_COLUMNS}
+            st.update(uuid=uuid, first_seen=self._clock(), show_count=0, fail_streak=0,
+                      total_fails=0, episodes=0, status=STATUS_OK)
+            self._states[uuid] = st
+        if filename:
+            st["filename"] = filename
+        return st
+
+    def _save(self, st: Dict[str, Any]) -> None:
+        if self.log is None:
+            return
+        try:
+            self.log.save_state(dict(st))
+        except Exception as e:
+            self.logger.warning(f"Could not save photo health state: {e}")
