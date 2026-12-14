@@ -496,3 +496,15 @@ class RemoteServerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PartnerConsumesBagTests(unittest.TestCase):
+    def test_partner_counts_as_shown_this_cycle(self):
+        photos = [photo(i, orientation="portrait") for i in range(6)]
+        pm = make_pm(photos=photos)
+        shown = []
+        for _ in range(3):                       # each "slide" = a bag pick + a partner
+            first = pm.get_random_photo_index()
+            partner = pm.get_random_portrait_image_index()
+            shown += [first, partner]
+        self.assertEqual(sorted(shown), list(range(6)))     # nothing repeated, nothing missed

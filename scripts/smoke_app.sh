@@ -4,6 +4,8 @@
 # Usage: scripts/smoke_app.sh [venv_dir] [seconds] [photo_timer]
 set -u
 cd "$(dirname "$0")/.."
+# A video on the first slide blocks the main loop until it ends (known limitation, see DEVELOPMENT.md),
+# so a run cut off mid-video is inconclusive. Retry once (SMOKE_RETRIED=1 marks the retry).
 VENV="${1:-venv}"; SECS="${2:-45}"; TIMER="${3:-5}"
 LIVE="$HOME/.photo_slideshow_config.json"
 WORK="$(mktemp -d /tmp/slideshow_smoke.XXXXXX)"
@@ -33,5 +35,9 @@ if grep -q "Traceback" "$WORK/stdout.txt" || echo "$NEW" | grep -q "Traceback"; 
 ERR=$(echo "$NEW" | grep " - ERROR - " | grep -v "voice_command_service")
 [ -n "$ERR" ] && { echo "FAIL: errors logged:"; echo "$ERR" | cut -c1-200 | head; fail=1; }
 grep -q "implemented in both" "$WORK/stdout.txt" && echo "WARN: duplicate SDL libs"
+if [ $fail != 0 ] && [ -z "${SMOKE_RETRIED:-}" ] && echo "$NEW" | grep -q "Failed to display video"; then
+  echo "INCONCLUSIVE: run was stopped during video playback; retrying once"
+  exec env SMOKE_RETRIED=1 "$0" "$@"
+fi
 [ $fail = 0 ] && echo "SMOKE PASS (${SLIDES} slides in ${SECS}s at a ${TIMER}s timer; isolated config, live config untouched)"
 exit $fail

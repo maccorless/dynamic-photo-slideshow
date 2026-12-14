@@ -1,0 +1,14 @@
+# Dependencies for CI and headless testing: no PyAudio/voice, no video stack.
+# Install with: pip install -r requirements-ci.txt
+osxphotos>=0.78.3
+requests>=2.34.0
+Pillow>=11.3.0,<12.0.0
+pillow-heif>=1.8.1,<1.9.0
+numpy>=2.2.6,<2.3
+pygame-ce>=2.5.8
+# Imported at module load by the display/video code (needed even when no video is played)
+pyvidplayer2>=0.9.37
+opencv-python-headless==4.12.0.88
+moviepy>=2.2.1
+imageio>=2.37.0
+pygame-gui>=0.6.14

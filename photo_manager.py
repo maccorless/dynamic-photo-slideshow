@@ -668,6 +668,13 @@ class PhotoManager:
             random.shuffle(self._bag)
         return random.randint(0, len(cache) - 1)   # everything blocked: don't loop forever
 
+    def _consume_from_bag(self, idx: int) -> None:
+        """Photos shown some other way (as a pair partner, as a memory) count as shown this cycle."""
+        try:
+            self._bag.remove(idx)
+        except ValueError:
+            pass
+
     def get_random_photo_index(self) -> int:
         """Pick the next photo: optionally an "On this day" memory, else the no-repeat bag."""
         cache = self.photos_cache or []
@@ -721,6 +728,7 @@ class PhotoManager:
         fresh = [i for i in candidates if cache[i].get('uuid') not in self._recent_otd]
         choice = random.choice(fresh or candidates)
         self._recent_otd.append(cache[choice].get('uuid'))
+        self._consume_from_bag(choice)
         return choice
 
     def _get_random_portrait_index_by_type(self, media_types: List[str]) -> Optional[int]:
@@ -732,9 +740,16 @@ class PhotoManager:
                             and not self.is_blocked(photo)]
         if not portrait_indices:
             return None
-        fresh = [i for i in portrait_indices if cache[i].get('uuid') not in self._recent_partners]
+        # Prefer portraits that haven't been shown yet in this shuffle cycle, then ones not
+        # used as a partner recently, so a pair never repeats a photo before the cycle ends.
+        self._refresh_bag(cache)
+        unseen = set(self._bag)
+        fresh = [i for i in portrait_indices
+                 if i in unseen and cache[i].get('uuid') not in self._recent_partners]
+        fresh = fresh or [i for i in portrait_indices if cache[i].get('uuid') not in self._recent_partners]
         choice = random.choice(fresh or portrait_indices)
         self._recent_partners.append(cache[choice].get('uuid'))
+        self._consume_from_bag(choice)
         return choice
 
     def get_random_portrait_image_index(self) -> Optional[int]:
