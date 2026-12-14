@@ -43,6 +43,7 @@ class SlideshowConfig:
         "NAV_HISTORY_SIZE": 100,
         "DEBUG_SCALING": False,
         "LOGGING_VERBOSE": False,
+        "log_level": "INFO",  # DEBUG / INFO / WARNING / ERROR
         # Video playback settings for v3.0
         'video_playback_enabled': True,
         'VIDEO_MAX_TIMER': 15, # seconds - maximum video length to play
@@ -56,10 +57,15 @@ class SlideshowConfig:
         # Voice command settings
         'voice_commands_enabled': True,
         'voice_provider': 'google', # Voice recognition provider ('google', 'mock')
-        'voice_confidence_threshold': 0.3, # Minimum confidence for recognition
+        'voice_confidence_threshold': 0.7, # Minimum confidence for recognition
         'voice_command_timeout': 2.0, # Seconds to listen for a command
         'voice_command_variants_path': 'voice_command_variants.json', # Path to voice command variants file
         'custom_voice_variants': {}, # Custom voice command variants (overrides defaults)
+        # Settings-UI keyword lists (comma-separated). Not applied yet: voice support is on hold.
+        'voice_next_keywords': 'next,forward,advance',
+        'voice_back_keywords': 'back,previous,backward',
+        'voice_pause_keywords': 'pause,stop,halt',
+        'voice_resume_keywords': 'resume,play,go,start',
         'voice_keywords': {
             "next": ["next", "forward", "advance", "right"],
             "back": ["back", "previous", "backward", "left"],
@@ -80,7 +86,8 @@ class SlideshowConfig:
         "OVERLAY_PLACEMENT": ["TOP", "BOTTOM"],
         "OVERLAY_ALIGNMENT": ["LEFT", "CENTER", "RIGHT"],
         "TRANSITION_EFFECT": ["fade", "crossfade", "cut"],
-        "FILTER_AND_OR": ["AND", "OR"]
+        "FILTER_AND_OR": ["AND", "OR"],
+        "log_level": ["DEBUG", "INFO", "WARNING", "ERROR"],
     }
     
     def __init__(self, path_config: Optional[PathConfig] = None):
@@ -134,7 +141,7 @@ class SlideshowConfig:
     POSITIVE_INT_KEYS = (
         "max_recent_photos", "fallback_photo_limit", "min_fallback_photos",
         "progress_log_interval", "download_batch_size", "cache_refresh_check_interval",
-        "new_photo_check_interval", "NAV_HISTORY_SIZE",
+        "new_photo_check_interval",
     )
     STRING_LIST_KEYS = ("FILTER_PEOPLE", "FILTER_PLACES", "FILTER_KEYWORD")
 
@@ -174,6 +181,8 @@ class SlideshowConfig:
             return self._is_int(value) and value >= 0
         elif key in self.POSITIVE_INT_KEYS:
             return self._is_int(value) and value > 0
+        elif key == "NAV_HISTORY_SIZE":
+            return self._is_int(value) and 1 <= value <= 10000
         elif key == "VIDEO_MAX_TIMER":
             return self._is_int(value) and 1 <= value <= 3600
         elif key == "TRANSITION_DURATION":

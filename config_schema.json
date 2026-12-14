@@ -10,7 +10,7 @@
           "description": "Time in seconds to display each photo before advancing to the next slide.",
           "default": 10,
           "min": 1,
-          "max": 3600,
+          "max": 86400,
           "unit": "seconds",
           "requires_restart": false
         },
@@ -27,7 +27,7 @@
           "description": "Maximum time in seconds to play each video. Videos longer than this will be cut off.",
           "default": 15,
           "min": 1,
-          "max": 600,
+          "max": 3600,
           "unit": "seconds",
           "requires_restart": false
         },
@@ -49,7 +49,7 @@
           "type": "integer",
           "label": "Overlay Font Size",
           "description": "Font size for date/location overlay text. Increase for readability from a distance. Text wraps to multiple lines if needed.",
-          "default": 36,
+          "default": 72,
           "min": 12,
           "max": 120,
           "unit": "px",
@@ -60,7 +60,11 @@
           "label": "Transition Effect",
           "description": "Visual transition between slides. Fade smoothly fades through black. Cut switches instantly.",
           "default": "fade",
-          "options": ["fade", "cut"],
+          "options": [
+            "fade",
+            "crossfade",
+            "cut"
+          ],
           "requires_restart": false
         },
         "TRANSITION_DURATION": {
@@ -68,8 +72,8 @@
           "label": "Transition Duration",
           "description": "Duration of fade transition in milliseconds. Only applies when transition effect is set to fade.",
           "default": 500,
-          "min": 100,
-          "max": 2000,
+          "min": 0,
+          "max": 10000,
           "unit": "ms",
           "requires_restart": false
         }
@@ -119,12 +123,13 @@
           "type": "boolean",
           "label": "Enable Voice Commands",
           "description": "Allow controlling the slideshow with voice commands (requires microphone).",
-          "default": true
+          "default": true,
+          "requires_restart": true
         },
         "voice_confidence_threshold": {
           "type": "float",
           "label": "Confidence Threshold",
-          "description": "Minimum confidence level (0-1) required for voice recognition. Lower values are more permissive.",
+          "description": "Minimum confidence level (0-1) required for voice recognition. Lower values are more permissive. (Not applied yet: voice support is on hold.)",
           "default": 0.7,
           "min": 0.0,
           "max": 1.0,
@@ -133,25 +138,25 @@
         "voice_next_keywords": {
           "type": "string",
           "label": "Next Keywords",
-          "description": "Comma-separated list of words to advance to next slide.",
+          "description": "Comma-separated list of words to advance to next slide. (Not applied yet: voice support is on hold.)",
           "default": "next,forward,advance"
         },
         "voice_back_keywords": {
           "type": "string",
           "label": "Back Keywords",
-          "description": "Comma-separated list of words to go to previous slide.",
+          "description": "Comma-separated list of words to go to previous slide. (Not applied yet: voice support is on hold.)",
           "default": "back,previous,backward"
         },
         "voice_pause_keywords": {
           "type": "string",
           "label": "Pause Keywords",
-          "description": "Comma-separated list of words to pause the slideshow.",
+          "description": "Comma-separated list of words to pause the slideshow. (Not applied yet: voice support is on hold.)",
           "default": "pause,stop,halt"
         },
         "voice_resume_keywords": {
           "type": "string",
           "label": "Resume Keywords",
-          "description": "Comma-separated list of words to resume the slideshow.",
+          "description": "Comma-separated list of words to resume the slideshow. (Not applied yet: voice support is on hold.)",
           "default": "resume,play,go,start"
         }
       }
@@ -182,7 +187,10 @@
           "label": "Combine Filters With",
           "description": "AND = photo must match all filter types (e.g. person AND place). OR = photo can match any filter type.",
           "default": "AND",
-          "options": ["AND", "OR"]
+          "options": [
+            "AND",
+            "OR"
+          ]
         }
       }
     },
@@ -193,32 +201,30 @@
           "type": "string",
           "label": "Album Name",
           "description": "Name of the Apple Photos album to use for the slideshow.",
-          "default": "All Photos"
+          "default": "All Photos",
+          "requires_restart": true
         },
         "NAV_HISTORY_SIZE": {
           "type": "integer",
-          "label": "Cache Size",
-          "description": "Number of photos to keep in memory cache for faster loading.",
+          "label": "Navigation History Size",
+          "description": "How many past slides \"back\" can return to. Applies on restart.",
           "default": 100,
-          "min": 10,
-          "max": 500,
-          "unit": "items"
+          "min": 1,
+          "max": 10000,
+          "unit": "slides",
+          "requires_restart": true
         },
         "log_level": {
           "type": "enum",
           "label": "Log Level",
           "description": "Amount of detail in log messages. DEBUG shows everything, ERROR shows only critical issues.",
           "default": "INFO",
-          "options": ["DEBUG", "INFO", "WARNING", "ERROR"]
-        },
-        "navigation_history_size": {
-          "type": "integer",
-          "label": "Navigation History Size",
-          "description": "Number of previously viewed slides to keep in history for back navigation.",
-          "default": 50,
-          "min": 10,
-          "max": 200,
-          "unit": "slides"
+          "options": [
+            "DEBUG",
+            "INFO",
+            "WARNING",
+            "ERROR"
+          ]
         }
       }
     }

@@ -26,9 +26,9 @@ from path_config import PathConfig
 from slideshow_exceptions import SlideshowError, ConfigurationError
 
 
-def setup_logging(verbose: bool = False) -> None:
-    """Setup logging configuration based on verbose setting."""
-    log_level = logging.DEBUG if verbose else logging.INFO
+def setup_logging(verbose: bool = False, level_name: str = "INFO") -> None:
+    """Setup logging. `verbose` forces DEBUG; otherwise `level_name` (settings: log_level) applies."""
+    log_level = logging.DEBUG if verbose else getattr(logging, str(level_name).upper(), logging.INFO)
     log_format = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
     
     logging.basicConfig(
@@ -37,7 +37,7 @@ def setup_logging(verbose: bool = False) -> None:
         handlers=[
             # Rotate so the log can't grow without bound (5 MB x 3 backups)
             logging.handlers.RotatingFileHandler(
-                PathConfig().log_file, maxBytes=5 * 1024 * 1024, backupCount=3),
+                PathConfig.create_from_env().log_file, maxBytes=5 * 1024 * 1024, backupCount=3),
             logging.StreamHandler(sys.stdout) if verbose else logging.NullHandler()
         ]
     )
@@ -313,7 +313,7 @@ def main() -> None:
         config.load_config()
         
         # Setup logging and get logger
-        setup_logging(config.get('verbose', False))
+        setup_logging(config.get('verbose', False), config.get('log_level', 'INFO'))
         logger = logging.getLogger(__name__)
         
         # Log user configuration summary
@@ -337,7 +337,7 @@ def main() -> None:
         # Create settings manager using the SAME config file as SlideshowConfig
         # This ensures settings changes are persisted to the correct file
         settings_manager = SettingsManager(
-            schema_path="config_schema.json",
+            schema_path=str(Path(__file__).resolve().parent / "config_schema.json"),
             config_path=str(config.config_path)  # Use SlideshowConfig's path
         )
         

@@ -4,6 +4,10 @@ Settings Manager - Handles configuration persistence and validation
 
 import json
 import logging
+import math
+import os
+import tempfile
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional, List
 from copy import deepcopy
@@ -23,7 +27,14 @@ class SettingsManager:
         """
         self.logger = logging.getLogger(__name__)
         self.schema_path = Path(schema_path)
+        if not self.schema_path.is_absolute() and not self.schema_path.exists():
+            # Relative paths resolve next to this module, not the launch directory
+            self.schema_path = Path(__file__).resolve().parent / self.schema_path
         self.config_path = Path(config_path)
+
+        # Keys in the user's file that are not in the schema (hand-set options such as
+        # OVERLAY_PLACEMENT, shuffle_photos, ...). They are preserved on every save.
+        self._extra: Dict[str, Any] = {}
         
         self.logger.debug(f"SettingsManager initialized with config_path: {self.config_path.absolute()}")
         
@@ -54,27 +65,45 @@ class SettingsManager:
             raise
     
     def _load_or_create_config(self) -> Dict[str, Any]:
-        """Load user config from JSON or create from defaults."""
+        """Load user config from JSON, or build defaults.
+
+        A missing file is created from defaults. An unreadable or corrupt file is moved
+        aside to <name>.corrupt-<timestamp> (never silently overwritten) and defaults are
+        used in memory; nothing is written until the user changes a setting.
+        """
+        self._extra = {}
         if self.config_path.exists():
             try:
                 with open(self.config_path, 'r') as f:
                     flat_config = json.load(f)
+                if not isinstance(flat_config, dict):
+                    raise ValueError(f"expected a JSON object, got {type(flat_config).__name__}")
                 self.logger.debug(f"Loaded user config from {self.config_path}")
-                
-                # Convert flat format to grouped format
+
+                self._extra = self._unknown_keys(flat_config)
                 grouped_config = self._flat_to_grouped(flat_config)
-                
-                # Validate and merge with defaults
                 return self._merge_with_defaults(grouped_config)
-            except json.JSONDecodeError as e:
-                self.logger.error(f"Invalid JSON in config file: {e}")
-                self.logger.debug("Creating new config from defaults")
-        
-        # Create config from defaults
+            except (json.JSONDecodeError, ValueError, OSError) as e:
+                backup = self.config_path.with_name(
+                    f"{self.config_path.name}.corrupt-{int(time.time())}")
+                self.logger.error(f"Config file unusable ({e}); keeping a copy at {backup}")
+                try:
+                    os.replace(self.config_path, backup)
+                except OSError as move_err:
+                    self.logger.error(f"Could not move the bad config aside: {move_err}")
+                return self._create_default_config()
+
+        # No file yet: create it from defaults
         config = self._create_default_config()
+        self.config = config
         self.save_config()
         return config
-    
+
+    def _unknown_keys(self, flat_config: Dict[str, Any]) -> Dict[str, Any]:
+        """Top-level keys of a flat config that the schema doesn't describe."""
+        known = {name for g in self.schema["schema"].values() for name in g["settings"]}
+        return {k: v for k, v in flat_config.items() if k != "version" and k not in known}
+
     def _create_default_config(self) -> Dict[str, Any]:
         """Create configuration dictionary from schema defaults."""
         config = {"version": self.schema["version"]}
@@ -161,11 +190,13 @@ class SettingsManager:
         # Notify listeners
         self._notify_change(group, setting, value, old_value)
         
-        # Auto-save
-        self.save_config()
-        
+        # Auto-save; report failure instead of pretending it worked
+        if not self.save_config():
+            self.logger.error(f"Setting {group}.{setting} changed in memory but could not be saved")
+            return False
+
         return True
-    
+
     def validate_setting(self, group: str, setting: str, value: Any) -> bool:
         """
         Validate a setting value against schema constraints.
@@ -188,7 +219,7 @@ class SettingsManager:
         
         # Type validation
         if setting_type == "integer":
-            if not isinstance(value, int):
+            if not isinstance(value, int) or isinstance(value, bool):
                 return False
             if "min" in setting_schema and value < setting_schema["min"]:
                 return False
@@ -196,7 +227,9 @@ class SettingsManager:
                 return False
         
         elif setting_type == "float":
-            if not isinstance(value, (int, float)):
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return False
+            if isinstance(value, float) and not math.isfinite(value):
                 return False
             if "min" in setting_schema and value < setting_schema["min"]:
                 return False
@@ -224,23 +257,39 @@ class SettingsManager:
     def save_config(self) -> bool:
         """
         Save current configuration to JSON file.
-        Converts grouped format to flat format for SlideshowConfig compatibility.
-        
+
+        Converts grouped format to the flat format SlideshowConfig reads and keeps any
+        keys the schema doesn't describe. The write is atomic (temp file + rename), so a
+        crash or full disk can never leave a truncated config.
+
         Returns:
             True if successful, False otherwise
         """
+        tmp_name = None
         try:
-            # Convert grouped format to flat format for SlideshowConfig
-            flat_config = self._grouped_to_flat(self.config)
-            
-            with open(self.config_path, 'w') as f:
+            flat_config = {**self._extra, **self._grouped_to_flat(self.config)}
+
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(self.config_path.parent), prefix=self.config_path.name + ".", suffix=".tmp")
+            with os.fdopen(fd, 'w') as f:
                 json.dump(flat_config, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, self.config_path)
+            tmp_name = None
             self.logger.info(f"Saved configuration to {self.config_path}")
             return True
         except Exception as e:
             self.logger.error(f"Failed to save config: {e}")
             return False
-    
+        finally:
+            if tmp_name and os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+
     def reload_config(self) -> bool:
         """
         Reload configuration from JSON file.

@@ -149,7 +149,7 @@ class SettingsWindow:
             # Create label
             pygame_gui.elements.UILabel(
                 relative_rect=pygame.Rect(20, y_offset, label_width, 30),
-                text=setting_data["label"] + ":",
+                text=setting_data["label"] + (" *" if setting_data.get("requires_restart") else "") + ":",
                 manager=self.manager,
                 container=tab_container
             )
