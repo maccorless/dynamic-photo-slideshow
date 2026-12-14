@@ -33,6 +33,10 @@ class FakeScratch:
         self.photos_cache = photos
         self.photos_db = object()
         self.boom = boom
+        self.raw = []
+
+    def _get_filtered_photos_including_missing(self):
+        return self.raw
 
     def load_photos(self):
         if self.boom:
@@ -93,6 +97,14 @@ class DailyRefreshTests(unittest.TestCase):
         pm = make_pm([photo("a", naive), photo("b", aware), photo("c", None)])
         self.assertEqual(pm.get_newest_photo_date(), aware)
 
+    def test_newest_date_ignores_icloud_only_items(self):
+        local = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        newer = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        pm = make_pm([{"uuid": "a", "date_taken": local, "path": __file__},
+                      {"uuid": "b", "date_taken": newer, "needs_export": True, "path": ""},
+                      {"uuid": "c", "date_taken": newer, "path": "/nonexistent/x.mov"}])
+        self.assertEqual(pm.get_newest_photo_date(), local)
+
     def test_newest_date_empty(self):
         self.assertIsNone(make_pm([]).get_newest_photo_date())
 
@@ -103,6 +115,59 @@ class DailyRefreshTests(unittest.TestCase):
         pm._make_scratch_manager = lambda: FakeScratch([photo("b", new)])
         pm.refresh_new_photos()
         self.assertEqual(pm.get_newest_photo_date(), new)
+
+
+class FakeInfo:
+    def __init__(self, uuid, ok=True, boom=False):
+        self.uuid, self.path, self.ismissing, self.hidden = uuid, None, True, False
+        self.ok, self.boom, self.calls = ok, boom, []
+
+    def export(self, dest, **kw):
+        self.calls.append(kw)
+        if self.boom:
+            raise RuntimeError("photokit denied")
+        return [dest + "/x"] if self.ok else []
+
+
+class DownloadMissingTests(unittest.TestCase):
+    def test_downloads_missing_with_photokit_then_requeries(self):
+        pm = make_pm([photo("a")])
+        info = FakeInfo("v1")
+        first = FakeScratch([photo("a")]); first.raw = [info]
+        second = FakeScratch([photo("a"), photo("v1")])
+        scratches = iter([first, second])
+        pm._make_scratch_manager = lambda: next(scratches)
+        self.assertEqual(pm.refresh_new_photos(), 1)
+        self.assertTrue(info.calls[0]["download_missing"])
+        self.assertTrue(info.calls[0]["use_photokit"])
+        self.assertIn("v1", [p["uuid"] for p in pm.photos_cache])
+
+    def test_unavailable_entry_replaced_in_place(self):
+        pm = make_pm([{"uuid": "a", "needs_export": True, "path": ""}, photo("b")])
+        info = FakeInfo("a")
+        first = FakeScratch([]); first.raw = [info]
+        good = {"uuid": "a", "path": __file__}
+        second = FakeScratch([good])
+        scratches = iter([first, second])
+        pm._make_scratch_manager = lambda: next(scratches)
+        pm.refresh_new_photos()
+        self.assertIs(pm.photos_cache[0], good)
+        self.assertEqual(pm.photos_cache[1]["uuid"], "b")
+
+    def test_download_failure_does_not_break_refresh(self):
+        pm = make_pm([photo("a")])
+        first = FakeScratch([photo("a"), photo("n")]); first.raw = [FakeInfo("x", boom=True)]
+        pm._make_scratch_manager = lambda: first
+        self.assertEqual(pm.refresh_new_photos(), 1)
+
+    def test_nothing_missing_skips_second_query(self):
+        pm = make_pm([photo("a")])
+        calls = []
+        def make():
+            calls.append(1); return FakeScratch([photo("a")])
+        pm._make_scratch_manager = make
+        pm.refresh_new_photos()
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

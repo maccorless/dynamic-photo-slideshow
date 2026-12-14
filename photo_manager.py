@@ -4,6 +4,8 @@ Handles Apple Photos integration, album verification, photo loading, and video d
 """
 
 import logging
+import os
+import tempfile
 import random
 import threading
 import time
@@ -672,6 +674,42 @@ class PhotoManager:
             target=self.refresh_new_photos, name="daily-photo-refresh", daemon=True)
         self._refresh_thread.start()
 
+    @staticmethod
+    def _is_unavailable(item) -> bool:
+        """True if a cache entry's original file isn't on disk (iCloud-only)."""
+        if isinstance(item, dict):
+            path = item.get('path')
+            return bool(item.get('needs_export')) or not path or not os.path.exists(path)
+        path = getattr(item, 'path', None)
+        return bool(getattr(item, 'ismissing', False)) or not path or not os.path.exists(path)
+
+    def _download_missing_originals(self, scratch) -> int:
+        """Ask Photos (via PhotoKit) to download every matching original not on disk.
+
+        Returns the number successfully downloaded. Never raises.
+        """
+        try:
+            candidates = [p for p in scratch._get_filtered_photos_including_missing()
+                          if not getattr(p, 'hidden', False) and self._is_unavailable(p)]
+        except Exception as e:
+            self.logger.error(f"Could not list missing originals: {e}")
+            return 0
+        if not candidates:
+            return 0
+        self.logger.info(f"Downloading {len(candidates)} missing originals from iCloud")
+        done = 0
+        for n, photo in enumerate(candidates, 1):
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    if photo.export(tmp, download_missing=True, use_photokit=True, overwrite=True):
+                        done += 1
+            except Exception as e:
+                self.logger.warning(f"Download failed for {getattr(photo, 'uuid', '?')}: {e}")
+            if n % 25 == 0:
+                self.logger.info(f"Download progress: {n}/{len(candidates)} ({done} ok)")
+        self.logger.info(f"Downloaded {done}/{len(candidates)} missing originals")
+        return done
+
     def refresh_new_photos(self) -> int:
         """Re-query the library and append photos not already cached.
 
@@ -685,7 +723,19 @@ class PhotoManager:
         try:
             scratch = self._make_scratch_manager()
             scratch.load_photos()
+            downloaded = self._download_missing_originals(scratch)
+            if downloaded:
+                # Re-query so paths/availability reflect the newly downloaded originals
+                scratch = self._make_scratch_manager()
+                scratch.load_photos()
             fresh = scratch.photos_cache or []
+            by_uuid = {p.get('uuid'): p for p in fresh}
+            # Replace entries that were unavailable, in place, so slide-history indices stay valid
+            for i, p in enumerate(self.photos_cache or []):
+                f = by_uuid.get(p.get('uuid'))
+                if f is not None and self._is_unavailable(p) and not self._is_unavailable(f):
+                    self.photos_cache[i] = f
+                    self._newest_cache_key = None  # availability changed; recompute newest date
             known = {p.get('uuid') for p in (self.photos_cache or [])}
             new = [p for p in fresh if p.get('uuid') not in known]
             if new:
@@ -719,6 +769,10 @@ class PhotoManager:
             return self._newest_cache_value
         best, best_ts = None, None
         for p in cache:
+            # Only count items whose original is actually on this Mac
+            path = p.get('path')
+            if p.get('needs_export') or p.get('is_derivative') or (path and not os.path.exists(path)):
+                continue
             d = p.get('date_taken')
             if not isinstance(d, datetime):
                 continue
