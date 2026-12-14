@@ -174,6 +174,58 @@ class TestPlayedLog(PlayedLogBase):
             self.release.set()
             log.close()
 
+    def test_enqueue_paths_do_not_wait_for_db_lock(self):
+        log = self.make()
+        held, done = threading.Event(), threading.Event()
+
+        def hold():
+            with log._lock:
+                held.set()
+                done.wait(5)
+
+        t = threading.Thread(target=hold)
+        t.start()
+        try:
+            self.assertTrue(held.wait(2))
+            t0 = time.monotonic()
+            pid = log.record_play("u", "a", "photo", "shown")
+            log.set_seconds(pid, 1.0)
+            log.save_state({"uuid": "u"})
+            self.assertLess(time.monotonic() - t0, 0.1)
+        finally:
+            done.set()
+            t.join(2)
+
+    def test_record_after_close_counts_dropped(self):
+        log = self.make()
+        log.close()
+        before = log.dropped
+        self.assertIsInstance(log.record_play("u", "a", "photo", "shown"), int)
+        log.set_seconds(1, 1.0)
+        log.save_state({"uuid": "u"})
+        self.assertEqual(log.dropped, before + 3)
+
+    def test_close_counts_items_stuck_behind_blocked_writer(self):
+        started = threading.Event()
+
+        def blocked(batch):
+            started.set()
+            self.release.wait(10)
+
+        log = self.make(queue_max=10)
+        with mock.patch.object(log, "_write_batch", blocked), \
+                mock.patch("played_log.CLOSE_JOIN_S", 0.2):
+            log.record_play("u", "a", "photo", "shown")
+            self.assertTrue(started.wait(2))
+            for _ in range(3):
+                log.record_play("u", "a", "photo", "shown")
+            t0 = time.monotonic()
+            log.close()
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual(log.dropped, 3)
+            self.assertTrue(log.flush(0.1))     # _pending reset
+            self.release.set()
+
     def test_db_error_disables_after_repeated_failures(self):
         log = self.make()
         calls = []

@@ -20,6 +20,7 @@ DAY = 86400.0
 BATCH_MAX = 50
 MAX_CONSECUTIVE_FAILURES = 5
 WARN_INTERVAL_S = 60.0
+CLOSE_JOIN_S = 1.0
 
 STATE_COLUMNS = ("uuid", "filename", "first_seen", "last_shown", "show_count", "fail_streak",
                  "total_fails", "episodes", "status", "quarantined_at", "last_error",
@@ -73,8 +74,7 @@ class PlayedLog:
     # ---- public API ----------------------------------------------------------------------
     def record_play(self, uuid: str, filename: str, kind: str, outcome: str,
                     error: str = "", seconds: Optional[float] = None) -> int:
-        with self._lock:
-            play_id = next(self._ids)
+        play_id = next(self._ids)      # atomic; must not take the DB lock (writer holds it)
         self._enqueue(("play", play_id, uuid, filename, self._clock(), kind, outcome, error, seconds))
         return play_id
 
@@ -162,13 +162,25 @@ class PlayedLog:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
+        with self._cond:
+            self._closed = True     # from here on _enqueue rejects (and counts) new items
         self._stop.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
-            thread.join(3.0)
-            if thread.is_alive():
-                return      # writer is stuck; leave the connection to it rather than hang
+            thread.join(CLOSE_JOIN_S)
+        leftovers = 0
+        while True:
+            try:
+                self._queue.get_nowait()
+                leftovers += 1
+            except queue.Empty:
+                break
+        with self._cond:
+            self.dropped += leftovers
+            self._pending = 0
+            self._cond.notify_all()
+        if thread is not None and thread.is_alive():
+            return          # writer is stuck; leave the connection to it rather than hang
         self._drop_connection()
         self.ok = False
 
@@ -243,15 +255,20 @@ class PlayedLog:
                 pass
 
     def _enqueue(self, item) -> None:
-        if not self._usable() or self._closed:
-            return
         with self._cond:
-            self._pending += 1
-        try:
-            self._queue.put_nowait(item)
-        except queue.Full:
-            self.dropped += 1
-            self._done(1)
+            if not self._usable() or self._closed:
+                if self.path is not None:
+                    self.dropped += 1
+                return
+            try:
+                self._queue.put_nowait(item)
+                self._pending += 1
+            except queue.Full:
+                self.dropped += 1
+
+    def _count_dropped(self, n: int) -> None:
+        with self._cond:
+            self.dropped += n
 
     def _done(self, n: int) -> None:
         with self._cond:
@@ -277,10 +294,10 @@ class PlayedLog:
                     self._write_batch(batch)
                     failures = 0
                 else:
-                    self.dropped += len(batch)
+                    self._count_dropped(len(batch))
             except Exception as e:
                 failures += 1
-                self.dropped += len(batch)
+                self._count_dropped(len(batch))
                 self._warn(f"Played log write failed ({failures}/{MAX_CONSECUTIVE_FAILURES}): {e}")
                 if failures >= MAX_CONSECUTIVE_FAILURES:
                     self.ok = False
