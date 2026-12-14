@@ -97,7 +97,9 @@ class PlayedLog:
             self._warn(f"Played log read failed: {e}")
             return {}
 
-    def summary(self, library_uuids: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+    def summary(self, library_uuids: Optional[Iterable[str]] = None,
+                with_ever: bool = True) -> Dict[str, Any]:
+        """Aggregates. with_ever=False skips the 'ever shown' scans (only needed for never_shown)."""
         out: Dict[str, Any] = {"shown_today": 0, "shown_7d": 0, "shown_total": 0,
                                "photos_ever_shown": 0, "never_shown": None,
                                "top_shown": [], "failures_by_reason": {}}
@@ -119,8 +121,10 @@ class PlayedLog:
                     f"SELECT COUNT(*) FROM plays WHERE {shown} AND ts>=?", (now - 7 * DAY,)).fetchone()[0]
                 out["shown_total"] = c.execute(
                     f"SELECT COUNT(*) FROM plays WHERE {shown}").fetchone()[0]
-                ever = {r[0] for r in c.execute(f"SELECT DISTINCT uuid FROM plays WHERE {shown}")}
-                ever |= {r[0] for r in c.execute("SELECT uuid FROM photo_state WHERE show_count>0")}
+                ever = set()
+                if with_ever or library is not None:
+                    ever = {r[0] for r in c.execute(f"SELECT DISTINCT uuid FROM plays WHERE {shown}")}
+                    ever |= {r[0] for r in c.execute("SELECT uuid FROM photo_state WHERE show_count>0")}
                 out["top_shown"] = [
                     {"filename": r[1], "count": r[2]} for r in c.execute(
                         f"SELECT uuid, MAX(filename), COUNT(*) AS n FROM plays WHERE {shown} "

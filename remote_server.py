@@ -153,6 +153,13 @@ class RemoteServer:
             def _json(self, code, obj):
                 self._send(code, json.dumps(obj, default=str).encode())
 
+            def _submit(self, *args) -> bool:
+                try:
+                    return bool(server.submit(*args))
+                except Exception:
+                    server.logger.exception("submit failed")
+                    return False
+
             def do_GET(self):
                 path = urlparse(self.path).path
                 if path == "/" or path == "/index.html":
@@ -165,7 +172,12 @@ class RemoteServer:
                 if path == "/api/stats":
                     if server.stats is None:
                         return self._json(404, {"error": "not found"})
-                    return self._json(200, server.stats())
+                    try:
+                        data = server.stats()
+                    except Exception:
+                        server.logger.exception("stats failed")
+                        return self._json(500, {"error": "unavailable"})
+                    return self._json(200, data)
                 if path == "/api/health":
                     return self._json(200, {"ok": True, "status": server.status()})
                 self._json(404, {"error": "not found"})
@@ -180,16 +192,20 @@ class RemoteServer:
                     if length <= 0 or length > MAX_BODY:
                         return self._json(413, {"error": "bad body size"})
                     req = json.loads(self.rfile.read(length))
+                    if not isinstance(req, dict):
+                        return self._json(400, {"error": "bad request"})
                     cmd, uuid = req.get("cmd"), req.get("uuid")
                 except (ValueError, AttributeError):
                     return self._json(400, {"error": "bad request"})
+                if not isinstance(cmd, str):
+                    return self._json(400, {"ok": False, "error": "unknown command"})
                 if cmd in ARG_COMMANDS:
                     if not isinstance(uuid, str) or not UUID_RE.fullmatch(uuid):
                         return self._json(400, {"ok": False, "error": "bad uuid"})
-                    return self._json(200, {"ok": bool(server.submit(cmd, uuid)), "cmd": cmd})
+                    return self._json(200, {"ok": self._submit(cmd, uuid), "cmd": cmd})
                 if cmd not in ALLOWED_COMMANDS:
                     return self._json(400, {"ok": False, "error": "unknown command"})
-                self._json(200, {"ok": bool(server.submit(cmd)), "cmd": cmd})
+                self._json(200, {"ok": self._submit(cmd), "cmd": cmd})
 
         try:
             self._httpd = ThreadingHTTPServer((self.host, self.port), Handler)

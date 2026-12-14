@@ -21,6 +21,12 @@ from slide_timer_manager import SlideTimerManager
 from health import HealthMonitor
 from schedule import SleepWindow
 
+def _error_type(err) -> Optional[str]:
+    """Exception class name only; messages can contain file paths and must not leave the app."""
+    m = re.match(r"([A-Za-z_][A-Za-z0-9_.]{0,60}):", str(err or ""))
+    return m.group(1) if m else None
+
+
 class TriggerType(Enum):
     """Types of triggers that can cause slideshow advancement."""
     TIMER = "timer"
@@ -1534,8 +1540,10 @@ class SlideshowController:
     # ---- commands (remote control / future inputs) -------------------------------------
     ARG_COMMANDS = ("unlock", "unblock_id")
     STATS_LIST_CAP = 200
-    NEVER_SHOWN_TTL = 60.0
-    _never_shown_cache: Optional[tuple] = None
+    STATS_TTL = 30.0
+    _stats_cache: Optional[tuple] = None   # (monotonic ts, summary, library size, never_shown)
+    _stats_clock = staticmethod(time.monotonic)
+    _stats_lock = threading.Lock()
 
     def submit_command(self, cmd: str, arg: Optional[str] = None) -> bool:
         """Queue a command from any thread; it runs on the main thread."""
@@ -1569,9 +1577,13 @@ class SlideshowController:
     def _execute_command(self, cmd: str, arg: Optional[str] = None) -> None:
         self.logger.debug(f"[COMMAND] {cmd}")
         if cmd == 'unlock' and arg:
-            self.photo_manager.photo_health.unlock(arg)
+            if self.photo_manager.photo_health.unlock(arg):
+                self.photo_manager.reinstate_uuid(arg)
+            self._stats_cache = None
         elif cmd == 'unblock_id' and arg:
-            self.photo_manager.blocklist.remove(arg)
+            if self.photo_manager.blocklist.remove(arg):
+                self.photo_manager.reinstate_uuid(arg)
+            self._stats_cache = None
         elif cmd == 'next':
             self.advance_slideshow(TriggerType.REMOTE, Direction.NEXT)
         elif cmd == 'back':
@@ -1743,35 +1755,41 @@ class SlideshowController:
 
     # ---- stats for the dashboard (called from the HTTP thread: read snapshots only) ---------
     def get_stats(self) -> Dict[str, Any]:
+        """Dashboard data. The expensive part (play-log aggregates, library size, never_shown) is
+        cached for STATS_TTL seconds. never_shown is an approximation: photos in the cached
+        library with no show_count>0 in PhotoHealth's state (it restarts from zero if the log is
+        disabled or reset)."""
         pm = self.photo_manager
-        log = getattr(pm, 'played_log', None)
-        summary = {}
-        if log is not None:
-            try:
-                summary = log.summary() or {}
-            except Exception as e:
-                self.logger.debug(f"stats summary failed: {e}")
-        photos = pm.get_cached_photos()                      # a copy, safe off the main thread
-        now = time.monotonic()
-        cached = self._never_shown_cache
-        if cached is None or now - cached[0] > self.NEVER_SHOWN_TTL:
-            library = {p.get('uuid') for p in photos if isinstance(p, dict) and p.get('uuid')}
-            cached = (now, len(library - pm.photo_health.shown_uuids()))
-            self._never_shown_cache = cached
+        with self._stats_lock:
+            cached = self._stats_cache
+            if cached is None or self._stats_clock() - cached[0] > self.STATS_TTL:
+                log = getattr(pm, 'played_log', None)
+                summary = {}
+                if log is not None:
+                    try:
+                        summary = log.summary(with_ever=False) or {}
+                    except Exception as e:
+                        self.logger.debug(f"stats summary failed: {e}")
+                photos = pm.get_cached_photos()              # a copy, safe off the main thread
+                library = {p.get('uuid') for p in photos if isinstance(p, dict) and p.get('uuid')}
+                cached = (self._stats_clock(), summary, len(photos),
+                          len(library - pm.photo_health.shown_uuids()))
+                self._stats_cache = cached
+        _, summary, library_n, never_shown = cached
         problems = pm.photo_health.problems()
         cap = self.STATS_LIST_CAP
 
         def trim(rows):
             return [{"uuid": r.get("uuid"), "filename": r.get("filename"), "reason": r.get("reason"),
-                     "error": r.get("error"), "since": r.get("since"), "retry_at": r.get("retry_at")}
+                     "error_type": _error_type(r.get("error")), "since": r.get("since"), "retry_at": r.get("retry_at")}
                     for r in rows[:cap]]
         return {
             "generated_at": time.time(),
-            "library": len(photos),
+            "library": library_n,
             "shown_today": summary.get("shown_today", 0),
             "shown_7d": summary.get("shown_7d", 0),
             "shown_total": summary.get("shown_total", 0),
-            "never_shown": cached[1],
+            "never_shown": never_shown,
             "top_shown": summary.get("top_shown", []),
             "failures_by_reason": summary.get("failures_by_reason", {}),
             "quarantined": trim(problems["quarantined"]),

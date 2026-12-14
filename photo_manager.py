@@ -725,6 +725,23 @@ class PhotoManager:
             self._reinstated[u] = keys[u]
         return n
 
+    def reinstate_uuid(self, uuid: str) -> bool:
+        """Put one photo (e.g. just unlocked/unblocked) back into the bag, once. True if inserted."""
+        if not uuid:
+            return False
+        cache = self.photos_cache or []
+        self._refresh_bag(cache)
+        if uuid in self.blocklist or self.photo_health.is_excluded(uuid):
+            return False
+        in_bag = set(self._bag)
+        for i, photo in enumerate(cache):
+            if photo.get('uuid') == uuid:
+                if i in in_bag:
+                    return False
+                self._bag.insert(random.randint(0, len(self._bag)), i)
+                return True
+        return False
+
     def _now(self) -> datetime:
         """Current local time (naive). Tests patch this for determinism."""
         return datetime.now()

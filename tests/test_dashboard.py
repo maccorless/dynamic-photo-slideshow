@@ -8,6 +8,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -68,13 +69,55 @@ class StatsTests(unittest.TestCase):
             c.photo_manager.blocklist.add(f"b{i}", f"b{i}.jpg")
         self.assertEqual(len(c.get_stats()["blocked"]), 200)
 
-    def test_never_shown_cached_60s(self):
+    def test_expensive_part_cached_30s(self):
         c = make_ctl()
+        now = [100.0]
+        c._stats_clock = lambda: now[0]
+        c.photo_manager.played_log = MagicMock()
+        c.photo_manager.played_log.summary.return_value = {"shown_today": 7}
         self.assertEqual(c.get_stats()["never_shown"], 5)
         c.photo_manager.photo_health.note_success("u0", "p0.jpg")
-        self.assertEqual(c.get_stats()["never_shown"], 5)       # cached
-        c._never_shown_cache = (c._never_shown_cache[0] - 61, c._never_shown_cache[1])
+        now[0] += 29
+        s = c.get_stats()
+        self.assertEqual((s["never_shown"], s["shown_today"]), (5, 7))
+        c.photo_manager.played_log.summary.assert_called_once_with(with_ever=False)
+        now[0] += 2
         self.assertEqual(c.get_stats()["never_shown"], 4)
+        self.assertEqual(c.photo_manager.played_log.summary.call_count, 2)
+
+    def test_error_text_not_exposed(self):
+        c = make_ctl()
+        c.clock.t += 7 * HOUR
+        c.photo_manager.photo_health.note_failure(
+            "u1", "a.jpg", "load_failed", "OSError: /Volumes/SomeDrive/secret name.jpg")
+        s = c.get_stats()
+        self.assertNotIn("SomeDrive", json.dumps(s))
+        self.assertEqual(s["failing"][0]["error_type"], "OSError")
+
+    def test_unlock_reinstates_into_bag_once(self):
+        c = make_ctl()
+        pm = c.photo_manager
+        pm._refresh_bag(pm.photos_cache)
+        fail_n(c, "u1", "one.jpg", 3)
+        pm._bag = [i for i in pm._bag if i != 1]          # drained
+        c.submit_command("unlock", "u1")
+        c.process_pending_commands()
+        self.assertEqual(pm._bag.count(1), 1)
+        c.submit_command("unlock", "u1")
+        c.process_pending_commands()
+        self.assertEqual(pm._bag.count(1), 1)
+        picked = [pm._next_from_bag(pm.photos_cache) for _ in range(len(pm._bag))]
+        self.assertIn(1, picked)
+
+    def test_unblock_id_reinstates_into_bag(self):
+        c = make_ctl()
+        pm = c.photo_manager
+        pm.blocklist.add("u2", "p2.jpg")
+        pm._refresh_bag(pm.photos_cache)
+        pm._bag = [i for i in pm._bag if i != 2]
+        c.submit_command("unblock_id", "u2")
+        c.process_pending_commands()
+        self.assertEqual(pm._bag.count(2), 1)
 
     def test_blocklist_entries_newest_first(self):
         b = BlockList(Path(tempfile.mkdtemp()) / "b.json")
@@ -173,10 +216,33 @@ class HttpTests(HttpBase):
             self.assertEqual(self.call("/api/command", "POST", body, self.token)[0], 400, body)
         self.assertTrue(self.c.command_queue.empty())
 
-    def test_page_is_served_without_stats_html_injection(self):
+    def test_page_is_served_with_health_section(self):
         code, body = self.call("/")
         self.assertEqual(code, 200)
         self.assertIn(b"Photo health", body)
+
+
+class RobustnessTests(HttpBase):
+    def test_stats_exception_gives_500_and_server_survives(self):
+        def boom():
+            raise RuntimeError("/Volumes/SomeDrive/secret name.jpg")
+        self.start(lambda c, a=None: True, boom)
+        code, body = self.call("/api/stats", token=self.token)
+        self.assertEqual(code, 500)
+        self.assertNotIn(b"SomeDrive", body)
+        self.assertEqual(self.call("/api/status", token=self.token)[0], 200)
+
+    def test_submit_exception_gives_ok_false(self):
+        def boom(*a):
+            raise RuntimeError("x")
+        self.start(boom, None)
+        code, body = self.call("/api/command", "POST", {"cmd": "next"}, self.token)
+        self.assertEqual((code, json.loads(body)["ok"]), (200, False))
+
+    def test_malformed_bodies_400(self):
+        self.start(lambda c, a=None: True, None)
+        for body in ({"cmd": ["x"]}, [1, 2], "str", 5):
+            self.assertEqual(self.call("/api/command", "POST", body, self.token)[0], 400, body)
 
 
 class CompatTests(HttpBase):
