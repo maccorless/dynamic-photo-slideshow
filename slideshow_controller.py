@@ -835,7 +835,7 @@ class SlideshowController:
 
             # Export images from iCloud if needed
             for photo in photos:
-                if photo.get('media_type') == 'image' and photo.get('needs_export'):
+                if photo.get('media_type') == 'image' and self.photo_manager.export_backed(photo):
                     self.photo_manager.export_image_if_needed(photo)
 
             # Slide ID already assigned during slide creation
@@ -868,7 +868,7 @@ class SlideshowController:
             self.logger.debug(f"Displaying single photo: {photo.get('filename', 'Unknown')}")
 
             # Export image from iCloud if needed
-            if photo.get('media_type') == 'image' and photo.get('needs_export'):
+            if photo.get('media_type') == 'image' and self.photo_manager.export_backed(photo):
                 self.photo_manager.export_image_if_needed(photo)
 
             # Slide ID already assigned during slide creation
@@ -907,7 +907,7 @@ class SlideshowController:
             video_path = video.get('path')
             
             # Handle videos that need to be exported from Apple Photos
-            if not video_path and video.get('needs_export'):
+            if (not video_path or not os.path.exists(video_path)) and self.photo_manager.export_backed(video):
                 self.logger.debug(f"Video needs export, calling photo_manager._export_video_temporarily")
                 video_path = self.photo_manager._export_video_temporarily(video)
                 if video_path:
@@ -1429,10 +1429,10 @@ class SlideshowController:
                             # Export images from iCloud if needed
                             if isinstance(photo_data, list):
                                 for photo in photo_data:
-                                    if photo.get('media_type') == 'image' and photo.get('needs_export'):
+                                    if photo.get('media_type') == 'image' and self.photo_manager.export_backed(photo):
                                         self.photo_manager.export_image_if_needed(photo)
                             elif isinstance(photo_data, dict):
-                                if photo_data.get('media_type') == 'image' and photo_data.get('needs_export'):
+                                if photo_data.get('media_type') == 'image' and self.photo_manager.export_backed(photo_data):
                                     self.photo_manager.export_image_if_needed(photo_data)
 
                             # Re-draw of a slide already counted/logged: the result is
@@ -1717,7 +1717,8 @@ class SlideshowController:
 
         self._maintain_photo_health(mono)
 
-        self.health.beat(**self._health_state())
+        if self.health.beat_due():
+            self.health.beat(**self._health_state())
 
     def _maintain_photo_health(self, mono: float) -> None:
         try:
@@ -1779,6 +1780,7 @@ class SlideshowController:
                 self._stats_cache = cached
         _, summary, library_n, never_shown = cached
         problems = pm.photo_health.problems()
+        blocked_all = pm.blocklist.entries()
         cap = self.STATS_LIST_CAP
 
         def trim(rows):
@@ -1797,7 +1799,10 @@ class SlideshowController:
             "quarantined": trim(problems["quarantined"]),
             "failing": trim(problems["failing"]),
             "locked": trim(problems["locked"]),
-            "blocked": pm.blocklist.entries()[:cap],
+            "blocked": blocked_all[:cap],
+            # true totals (the lists above are capped)
+            "counts": {"quarantined": len(problems["quarantined"]), "failing": len(problems["failing"]),
+                       "locked": len(problems["locked"]), "blocked": len(blocked_all)},
         }
 
     HEALTH_OVERLAY_SECONDS = 15
@@ -1809,8 +1814,8 @@ class SlideshowController:
                  f"Library: {st['library']} photos",
                  f"Shown: today {st['shown_today']}, 7d {st['shown_7d']}, total {st['shown_total']}",
                  f"Never shown: {st['never_shown']}",
-                 f"Quarantined {len(st['quarantined'])}, failing {len(st['failing'])}, "
-                 f"locked {len(st['locked'])}, blocked {len(st['blocked'])}"]
+                 f"Quarantined {st['counts']['quarantined']}, failing {st['counts']['failing']}, "
+                 f"locked {st['counts']['locked']}, blocked {st['counts']['blocked']}"]
         for status in ("quarantined", "failing", "locked", "blocked"):
             for row in st[status]:
                 if len(lines) >= 10:

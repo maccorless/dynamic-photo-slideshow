@@ -54,10 +54,10 @@ To add a setting: add it to `DEFAULT_CONFIG` (+ validation), add it to the schem
 | `REMOTE_CONTROL_ENABLED` | false | Serve the phone remote (restart needed) |
 | `REMOTE_CONTROL_PORT` / `_BIND` | 8765 / 0.0.0.0 | Use `127.0.0.1` to keep it on this Mac |
 | `STALL_RECOVERY_ENABLED` | true | Force a new slide if the show stops advancing |
-| `PLAYED_LOG_ENABLED` | true | Keep the play history database (off: health runs in memory only) |
-| `PLAYED_LOG_RETENTION_DAYS` | 365 | Play rows older than this are pruned at startup (30-3650) |
-| `QUARANTINE_AFTER_FAILURES` | 3 | Strikes before a photo is quarantined (1-10) |
-| `QUARANTINE_RETRY_DAYS` | 7 | How long a quarantined photo is left out before one more chance (1-90) |
+| `PLAYED_LOG_ENABLED` | true | Keep the play history database (off: health runs in memory only) Needs restart. |
+| `PLAYED_LOG_RETENTION_DAYS` | 365 | Play rows older than this are pruned at startup (30-3650) Needs restart. |
+| `QUARANTINE_AFTER_FAILURES` | 3 | Strikes before a photo is quarantined (1-10) Needs restart. |
+| `QUARANTINE_RETRY_DAYS` | 7 | How long a quarantined photo is left out before one more chance (1-90) Needs restart. |
 | `RECENT_SHUFFLE_ENABLED` | true | Recent photos appear more often (needs `SMART_SHUFFLE`) |
 | `RECENT_SHUFFLE_DAYS` | 30 | "Recent" = capture date within this many days (1-365) |
 | `RECENT_SHUFFLE_WEIGHT` | 3 | Copies of a recent photo per shuffle cycle (1-10; 1 = off) |
@@ -73,18 +73,18 @@ The block list is `~/.photo_slideshow_blocklist.json` (UUIDs only; nothing is ch
 
 `played_log.py` writes `~/.photo_slideshow_played.db` (in the cache directory) from one background thread; a full queue drops the write rather than slow the show, and any database trouble turns the log into a no-op. A file that is not a valid database is moved aside (with its `-wal`/`-shm` files) and recreated.
 
-- **`plays`**: `id, uuid, filename, ts, kind` (`photo`/`pair`/`video`), `outcome` (`shown`, a failure reason, or a neutral reason), `error`, `seconds` (how long it stayed up, capped at one hour, filled in when the next slide replaces it). Rows older than `PLAYED_LOG_RETENTION_DAYS` are pruned at startup.
+- **`plays`**: `id, uuid, filename, ts, kind` (`photo`/`pair`/`video`), `outcome` (`shown`, a failure reason, or a neutral reason), `error`, `seconds` (how long it stayed up, capped at one hour, filled in when the next slide replaces it). Rows older than `PLAYED_LOG_RETENTION_DAYS` are pruned at startup. The database and its `-wal`/`-shm` files are created mode 0600.
 - **`photo_state`**: one row per photo, `uuid` primary key: `filename, first_seen, last_shown, show_count, fail_streak, total_fails, episodes, status` (`ok`/`quarantined`/`locked`), `quarantined_at, last_error, last_reason, last_strike_ts`. Never pruned.
 
 ### Health rules
 - A failed display (`load_failed`, `file_missing`, `export_failed`, `unsupported`, ...) is a **strike**. A shown photo clears its streak, status and episodes.
 - **3 strikes in a row** (`QUARANTINE_AFTER_FAILURES`) quarantine the photo: it is never selected for `QUARANTINE_RETRY_DAYS` (7). After that it is back on probation (selectable and re-added to the shuffle bag); **3 more strikes lock it** until someone unlocks it; one success clears it.
-- Not strikes: `memory`, `shutdown`, `transient` (I/O errors, a vanished `/Volumes` mount), `test`, `display_error`. Strikes on the same photo are at least 5 minutes apart.
+- Not strikes: `memory`, `shutdown` (reserved, not produced yet), `transient` (I/O errors, a vanished `/Volumes` mount), `test`, `display_error`. Strikes on the same photo are at least 5 minutes apart.
 - **Outage guard:** 3 distinct photos failing one after another with no success in between look like an outage (disk gone, no memory), so further failures are not struck and the provisional strikes of that run are rolled back.
 - **Latency, in plain words:** a failure happens only when the photo comes up, so a normal photo needs about 3 shuffle cycles (3 appearances) to be quarantined; recent photos (several copies per cycle) get there sooner. Locking takes about 3 more cycles after the 7-day retry. Failed slides are skipped immediately; if everything fails in a row the controller retries after 5, 15, 60, then every 300 s.
 
 ### Dashboard
-- The remote page has a library-health section fed by `GET /api/stats` (token required; only served when the app supplies stats): library size, shown today / 7 days / total, never shown, top shown, failures by reason, and the quarantined, failing, locked and blocked lists (capped at 200). `unlock` and `unblock_id` are commands that carry a photo id (`[A-Za-z0-9-]`, up to 64 chars) and run on the main thread, which also puts the photo back into the bag.
+- The remote page has a library-health section fed by `GET /api/stats` (token required; only served when the app supplies stats): one summary line (library size, never shown, shown today / 7 days / total) and the quarantined, failing, locked and blocked lists (capped at 200). `GET /api/stats` additionally returns top shown, failures by reason and the true list counts (`counts`); the page does not render those. `unlock` and `unblock_id` are commands that carry a photo id (`[A-Za-z0-9-]`, up to 64 chars) and run on the main thread, which also puts the photo back into the bag.
 - Key **`h`** shows a read-only health summary on the frame for 15 s (press again to dismiss). It also works over a video.
 
 ### Recent shuffle
@@ -98,6 +98,8 @@ Applies only to the Smart Shuffle bag (`SMART_SHUFFLE` on). Photos whose **captu
 - Failure rows exist only for strikes plus rate-limited rows (one per reason per 5 min) for neutral reasons; unlock/unblock leave no row.
 - `never_shown` is an approximation (library minus photos the health state has seen shown; it restarts from zero if the log is disabled or reset).
 - The stats numbers are cached for 30 s.
+- Long Wi-Fi outage with a mixed library: cloud-only photos fail with `export_failed` between local successes, so the outage guard (3 consecutive distinct failures) may not trip and those photos can be quarantined and eventually locked; unlock them from the dashboard (or the `unlock` command).
+- Export cache pruning (over ~4 GB) triggers a re-export of an export-backed photo or video, not a strike.
 - The app does not install the frame's watchdog LaunchAgent; use `scripts/install_watchdog.sh --load`.
 
 ## Remote control (optional)

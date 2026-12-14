@@ -17,7 +17,10 @@ cfg["VIDEO_MAX_TIMER"] = 10   # short videos too, so a clip on the first slide c
 cfg["show_countdown_timer"] = True
 json.dump(cfg, open(out, "w"), indent=2)
 PY
-export PHOTO_SLIDESHOW_CONFIG_DIR="$WORK" PHOTO_SLIDESHOW_LOG_DIR="$WORK"
+export PHOTO_SLIDESHOW_CONFIG_DIR="$WORK" PHOTO_SLIDESHOW_LOG_DIR="$WORK" PHOTO_SLIDESHOW_CACHE_DIR="$WORK"
+# The play log must live in $WORK; remember what (if anything) is in the real home so we can prove it is untouched.
+home_played() { stat -f '%N %m %z' "$HOME"/.photo_slideshow_played.db* 2>/dev/null; }
+HOME_PLAYED_BEFORE="$(home_played)"
 LOG="$WORK/.photo_slideshow.log"
 pkill -f main_pygame.py 2>/dev/null; sleep 2
 "$VENV/bin/python" main_pygame.py > "$WORK/stdout.txt" 2>&1 &
@@ -33,6 +36,8 @@ SLIDES=$(echo "$NEW" | sed -n 's/.*Session Summary: \([0-9]*\) slides.*/\1/p' | 
 if grep -q "Traceback" "$WORK/stdout.txt" || echo "$NEW" | grep -q "Traceback"; then echo "FAIL: traceback"; fail=1; fi
 ERR=$(echo "$NEW" | grep " - ERROR - " | grep -v "voice_command_service")
 [ -n "$ERR" ] && { echo "FAIL: errors logged:"; echo "$ERR" | cut -c1-200 | head; fail=1; }
+[ "$(home_played)" = "$HOME_PLAYED_BEFORE" ] || { echo "FAIL: ~/.photo_slideshow_played.db* changed during the run (cache dir not isolated)"; fail=1; }
+ls "$WORK"/.photo_slideshow_played.db >/dev/null 2>&1 || { echo "FAIL: play log not created in the isolated dir"; fail=1; }
 grep -q "implemented in both" "$WORK/stdout.txt" && echo "WARN: duplicate SDL libs"
 if [ $fail != 0 ] && [ -z "${SMOKE_RETRIED:-}" ] && echo "$NEW" | grep -q "Failed to display video"; then
   echo "INCONCLUSIVE: run was stopped during video playback; retrying once"

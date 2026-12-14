@@ -158,6 +158,8 @@ class PhotoHealth:
             if not st or st["status"] == STATUS_OK:
                 return False
             st.update(status=STATUS_OK, fail_streak=0, episodes=0, quarantined_at=None)
+            # A later outage rollback must not restore the old quarantined snapshot.
+            self._provisional = [(u, snap) for u, snap in self._provisional if u != uuid]
             self._save(st)
             return True
 

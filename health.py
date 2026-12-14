@@ -58,6 +58,10 @@ class HealthMonitor:
         data.update(state)
         return data
 
+    def beat_due(self) -> bool:
+        """True if a non-forced beat() would write now (lets callers skip building the state)."""
+        return self._clock() - self._last_write >= self.write_interval
+
     def beat(self, force: bool = False, **state: Any) -> bool:
         """Write the heartbeat file if due. Returns True if a write happened."""
         now = self._clock()

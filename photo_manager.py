@@ -1380,9 +1380,24 @@ class PhotoManager:
             self.logger.warning(f"Export cache prune failed: {e}")
         return freed
 
+    @staticmethod
+    def export_backed(photo_data: Dict[str, Any]) -> bool:
+        """True if the photo can be (re-)exported from Photos: it needs export now, or it was
+        exported earlier (needs_export cleared) and still holds its osxphotos object."""
+        return bool(isinstance(photo_data, dict)
+                    and (photo_data.get('needs_export') or photo_data.get('osxphoto_object') is not None))
+
+    @classmethod
+    def needs_export_now(cls, photo_data: Dict[str, Any]) -> bool:
+        """Export-backed and the file is not on disk (never exported, or pruned from the cache)."""
+        if not cls.export_backed(photo_data):
+            return False
+        path = photo_data.get('path')
+        return bool(photo_data.get('needs_export')) or not path or not os.path.exists(path)
+
     def _export_photo_temporarily(self, photo_data: Dict[str, Any]) -> Optional[str]:
         """Export a photo from Apple Photos (iCloud) to a temporary location with caching."""
-        if not photo_data.get('needs_export'):
+        if not self.export_backed(photo_data):
             self.logger.debug(f"[EXPORT-DEBUG] Photo does not need export: needs_export={photo_data.get('needs_export')}")
             return None
         if not photo_data.get('osxphoto_object'):
@@ -1452,7 +1467,7 @@ class PhotoManager:
     
     def _export_video_temporarily(self, photo_data: Dict[str, Any]) -> Optional[str]:
         """Export a video from Apple Photos to a temporary location with caching."""
-        if not photo_data.get('needs_export'):
+        if not self.export_backed(photo_data):
             self.logger.error(f"[EXPORT-DEBUG] Video does not need export: needs_export={photo_data.get('needs_export')}")
             return None
         if not photo_data.get('osxphoto_object'):
@@ -1515,8 +1530,9 @@ class PhotoManager:
             return None
 
     def export_image_if_needed(self, photo_data: Dict[str, Any]) -> Optional[str]:
-        """Export an image from Apple Photos if it needs export (iCloud)."""
-        if not photo_data.get('needs_export'):
+        """Export an image from Apple Photos if it needs export (iCloud), or re-export it if the
+        exported file was pruned from the cache."""
+        if not self.needs_export_now(photo_data):
             return photo_data.get('path')
         if not photo_data.get('osxphoto_object'):
             self.logger.error(f"No osxphoto_object found in photo data")

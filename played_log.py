@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS plays(
     outcome TEXT, error TEXT, seconds REAL);
 CREATE INDEX IF NOT EXISTS idx_plays_ts ON plays(ts);
 CREATE INDEX IF NOT EXISTS idx_plays_uuid ON plays(uuid);
+CREATE INDEX IF NOT EXISTS idx_plays_outcome_ts ON plays(outcome, ts);
 CREATE TABLE IF NOT EXISTS photo_state(
     uuid TEXT PRIMARY KEY, filename TEXT, first_seen REAL, last_shown REAL,
     show_count INTEGER, fail_streak INTEGER, total_fails INTEGER, episodes INTEGER,
@@ -219,7 +220,20 @@ class PlayedLog:
             except Exception:
                 pass
 
+    def _restrict_permissions(self) -> None:
+        """The log lists what was shown: keep the database and its sidecars private (0600)."""
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(str(self.path) + suffix, 0o600)
+            except OSError:
+                pass
+
     def _connect(self) -> sqlite3.Connection:
+        try:
+            if not self.path.exists():      # create it private from the start; sqlite copies the mode to -wal/-shm
+                os.close(os.open(str(self.path), os.O_CREAT | os.O_WRONLY, 0o600))
+        except OSError:
+            pass
         conn = sqlite3.connect(str(self.path), timeout=BUSY_TIMEOUT_MS / 1000.0, check_same_thread=False)
         try:
             conn.execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT_MS)}")
@@ -230,6 +244,7 @@ class PlayedLog:
                 raise sqlite3.DatabaseError(f"quick_check: {row[0] if row else 'no result'}")
             conn.executescript(_SCHEMA)
             conn.commit()
+            self._restrict_permissions()
             return conn
         except Exception:
             conn.close()

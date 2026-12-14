@@ -626,6 +626,105 @@ class ControllerHealthIntegrationTests(unittest.TestCase):
         self.advance()
         self.assertEqual(self.c.stats_photos_displayed, 0)
 
+    # ---- export cache pruning, permissions, misc -------------------------------------------
+    @staticmethod
+    def _exportable(name, media="image"):
+        """Export-backed photo whose exported file was pruned: needs_export False, osxphoto_object kept."""
+        ext = ".jpg" if media == "image" else ".mov"
+        return lambda d: {"uuid": name, "filename": name + ext, "path": str(d / "pruned" / (name + ext)),
+                          "media_type": media, "orientation": "landscape", "width": 400, "height": 300,
+                          "needs_export": False, "osxphoto_object": object()}
+
+    def test_pruned_export_is_reexported_not_a_strike(self):
+        photo = self._exportable("icloud1")
+        self.build([self.good(0), photo])
+        photo = self.pm.photos_cache[1]
+        exports = []
+
+        def fake_export(p):
+            exports.append(p["uuid"])
+            (self.dir / "pruned").mkdir(exist_ok=True)
+            Image.new("RGB", (400, 300), (1, 2, 3)).save(p["path"], "JPEG")
+            return p["path"]
+        with mock.patch.object(self.pm, "_export_photo_temporarily", side_effect=fake_export):
+            for _ in range(2):                        # export, prune (delete), display again
+                self.assertIs(self.display.display_photo(photo, "", 5), True)
+                os.remove(photo["path"])
+        self.assertEqual(exports, ["icloud1", "icloud1"])
+        self.assertEqual(self.display.last_display_failures, [])
+        self.assertEqual(self.pm.photo_health.total_fails("icloud1"), 0)
+
+    def test_pruned_export_reexport_failure_is_export_failed(self):
+        photo = self._exportable("icloud2")
+        self.build([self.good(0), photo])
+        with mock.patch.object(self.pm, "_export_photo_temporarily", return_value=None):
+            self.assertIs(self.display.display_photo(self.pm.photos_cache[1], "", 5), False)
+        self.assertEqual([r for _, r, _ in self.display.last_display_failures], ["export_failed"])
+
+    def test_pruned_video_export_is_reexported(self):
+        vid = self._exportable("icloudv", "video")
+        self.build([self.good(0), vid])
+        vid = self.pm.photos_cache[1]
+        slide = {"type": "video", "photos": [vid], "photo_indices": [1], "location_string": "",
+                 "slide_timer": 5, "slide_id": 97}
+        calls = []
+
+        def fake_export(p):
+            calls.append(1)
+            (self.dir / "pruned").mkdir(exist_ok=True)
+            Path(p["path"]).write_bytes(b"x")
+            return p["path"]
+        with mock.patch.object(self.pm, "_export_video_temporarily", side_effect=fake_export), \
+                mock.patch.object(self.display, "display_video", return_value=True):
+            self.c._slide_failures = []
+            self.assertTrue(self.c._display_video_content(slide))
+            os.remove(vid["path"])
+            self.assertTrue(self.c._display_video_content(slide))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.c._slide_failures, [])
+
+    def test_played_log_files_are_private(self):
+        self.build([self.good(i) for i in range(3)])
+        self.advance(2)
+        self.pm.played_log.flush(2.0)
+        base = str(self.pm.played_log.path)
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.exists(base + suffix):
+                self.assertEqual(os.stat(base + suffix).st_mode & 0o777, 0o600, suffix)
+        self.assertTrue(os.path.exists(base))
+
+    def test_unlock_drops_provisional_entries_so_outage_rollback_cannot_resurrect(self):
+        self.build([self.good(0)])
+        h = self.pm.photo_health
+        for _ in range(3):
+            self.now[0] += 400
+            h.note_failure("u1", "u1", "load_failed", "x")
+            h._consec_failed = 0          # keep these strikes without tripping the outage guard
+        self.assertTrue(h.is_excluded("u1"))
+        self.assertTrue(h.unlock("u1"))
+        self.assertFalse(any(u == "u1" for u, _ in h._provisional))
+        h._rollback_provisional()
+        self.assertFalse(h.is_excluded("u1"))
+        self.assertEqual(h._states["u1"]["status"], "ok")
+
+    def test_overlay_uses_true_counts_beyond_the_list_cap(self):
+        self.build([self.good(0)])
+        h = self.pm.photo_health
+        for i in range(205):
+            st = h._state(f"q{i}", f"q{i}.jpg")
+            st.update(status="locked", quarantined_at=1.0)
+        self.c._stats_cache = None
+        lines = self.c.health_overlay_lines()
+        self.assertIn("locked 205", lines[4])
+        self.assertLessEqual(len(self.c.get_stats()["locked"]), 200)
+
+    def test_heartbeat_skips_state_when_not_due(self):
+        self.build([self.good(0)])
+        self.c.health.beat(force=True, **self.c._health_state())
+        with mock.patch.object(self.pm.photo_health, "counts") as counts:
+            self.c.periodic_maintenance(force=True)
+        counts.assert_not_called()
+
     # ---- setup / settings ----------------------------------------------------------------
     def test_played_log_disabled_setting_runs_in_memory(self):
         self.build([self.good(i) for i in range(self.GOOD)], PLAYED_LOG_ENABLED=False)
@@ -797,7 +896,8 @@ class HealthLifecycleTests(unittest.TestCase):
         self.now[0] += 7 * DAYS + 1
         self.assertEqual(len(health.due_for_retry()), 2)
         self.check_stats(0, 0)                      # no longer excluded, so not "quarantined" now
-        self.pm.reinstate_due(min_interval=0)
+        self.pm._bag = [i for i, p in enumerate(self.pm.photos_cache) if p["uuid"] not in self.BAD]
+        self.assertEqual(self.pm.reinstate_due(min_interval=0), 2)
         self.assertTrue({i for i, p in enumerate(self.pm.photos_cache) if p["uuid"] in self.BAD}
                         <= set(self.pm._bag))
         for _ in range(3):
@@ -821,16 +921,33 @@ class HealthLifecycleTests(unittest.TestCase):
         self.check_stats(*(lambda c: (c["quarantined"], c["locked"]))(health.counts()))
 
     def test_outage_does_not_quarantine(self):
+        """A real outage: every file vanishes, so every display records file_missing."""
         health = self.pm.photo_health
-        with mock.patch.object(self.display, "display_photo", return_value=False):
+        paths = [p["path"] for p in self.pm.photos_cache]
+        saved = {p: Path(p).read_bytes() for p in paths if os.path.exists(p)}
+        for p in saved:
+            os.remove(p)
+        calls = []
+        real = health.note_failure
+
+        def spy(*a, **kw):
+            calls.append(a)
+            return real(*a, **kw)
+        with mock.patch.object(health, "note_failure", side_effect=spy):
             for _ in range(50):
                 self.now[0] += 400
                 self.c.advance_slideshow(TriggerType.KEY_NEXT, Direction.NEXT)
+        self.assertGreaterEqual(len(calls), 50)
+        self.assertTrue(all(a[2] == "file_missing" for a in calls))
         problems = health.problems()
         self.assertEqual((problems["quarantined"], problems["locked"]), ([], []))
         self.assertEqual(health.counts(), {"quarantined": 0, "locked": 0})
+        for st in health._states.values():
+            self.assertLessEqual(st["fail_streak"], 2)       # nobody reached the strike limit
         self.assertLessEqual(len(self.rows("outcome!='shown'")), 12)
-        # Recovery: the show resumes and nothing is blocked.
+        # Recovery: the files are back, the show resumes and nothing is excluded.
+        for p, data in saved.items():
+            Path(p).write_bytes(data)
         self.script += ["good-0", "good-1", "good-2"]
         for _ in range(3):
             self.advance_one()

@@ -174,14 +174,14 @@
         "PLAYED_LOG_ENABLED": {
           "type": "boolean",
           "label": "Play History",
-          "description": "Record which photos were shown and track photos that fail to load.",
+          "description": "Record which photos were shown and track photos that fail to load. Needs restart.",
           "default": true,
           "requires_restart": true
         },
         "PLAYED_LOG_RETENTION_DAYS": {
           "type": "integer",
           "label": "History Kept",
-          "description": "How long play history is kept.",
+          "description": "How long play history is kept. Needs restart.",
           "default": 365,
           "min": 30,
           "max": 3650,
@@ -191,7 +191,7 @@
         "QUARANTINE_AFTER_FAILURES": {
           "type": "integer",
           "label": "Strikes Before Quarantine",
-          "description": "Failed loads in a row before a photo is set aside.",
+          "description": "Failed loads in a row before a photo is set aside. Needs restart.",
           "default": 3,
           "min": 1,
           "max": 10,
@@ -201,7 +201,7 @@
         "QUARANTINE_RETRY_DAYS": {
           "type": "integer",
           "label": "Quarantine Length",
-          "description": "Days a failing photo is set aside before it gets another chance.",
+          "description": "Days a failing photo is set aside before it gets another chance. Needs restart.",
           "default": 7,
           "min": 1,
           "max": 90,

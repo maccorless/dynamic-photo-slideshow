@@ -215,7 +215,8 @@ class PygameDisplayManager:
         NOT drawn here (the caller decides)."""
         photo_path = photo_data.get('path')
         try:
-            if (not photo_path or not os.path.exists(photo_path)) and photo_data.get('needs_export'):
+            if ((not photo_path or not os.path.exists(photo_path))
+                    and (photo_data.get('needs_export') or photo_data.get('osxphoto_object') is not None)):
                 self.logger.info(f"[{tag}] Photo needs export from iCloud, attempting download...")
                 exported_path = None
                 if hasattr(self, 'controller') and self.controller and hasattr(self.controller, 'photo_manager'):
