@@ -103,8 +103,14 @@ class PygameDisplayManager:
         self._voice_overlay_until = 0.0
         self._pending_countdown = None      # set by any thread, drawn by tick_overlays (main thread)
         self._base_frame = None             # copy of the slide before overlays, to restore the corner
-        self._drawn_overlays = (None, None)
-        
+        self._drawn_overlays = (None, None, None)
+        self._clock = time.time             # injectable, so tests can fake the passage of time
+        self._info_lock = threading.Lock()
+        self._info_lines = None             # tuple of strings, set by any thread (show_info_overlay)
+        self._info_until = 0.0
+        self._info_rect = None              # where the box was last drawn (main thread only)
+        self._video_info_drawn = None       # info lines baked into the last painted video frame
+
         # Surface rendering lock for thread safety
         self._surface_lock = threading.Lock()
         
@@ -463,10 +469,13 @@ class PygameDisplayManager:
         try:
             now = time.time()
             paused = bool(getattr(getattr(self, 'controller', None), 'is_paused', False))
+            info = self._current_info()
             if paused:
                 if v['paused_at'] is None:
                     v['paused_at'] = now
                     self.pause_video()
+                if info != self._video_info_drawn:
+                    self._paint_video_frame(v, v['paused_at'] - v['start'], info)   # box appeared/vanished
                 return True
             if v['paused_at'] is not None:
                 self.resume_video()
@@ -485,15 +494,26 @@ class PygameDisplayManager:
                     self._finish_video()
                     return True
 
-            self.screen.fill(self.BLACK)
-            video.draw(self.screen, v['pos'])
-            self._add_video_overlays(v['path'], max(0, int(v['slide_timer'] - elapsed)), self.current_video_overlays)
-            pygame.display.flip()
+            self._paint_video_frame(v, elapsed, info)
             return True
         except Exception as e:
             self.logger.error(f"[VIDEO-PLAYBACK-ERROR] {os.path.basename(v['path'])}: {e}", exc_info=True)
             self._finish_video()                               # move on rather than stall on a bad video
             return True
+
+    def _paint_video_frame(self, v, elapsed, info) -> None:
+        """Draw the current video frame, its overlays and the info box (if any). Main thread."""
+        self.screen.fill(self.BLACK)
+        v['video'].draw(self.screen, v['pos'])
+        self._add_video_overlays(v['path'], max(0, int(v['slide_timer'] - elapsed)), self.current_video_overlays)
+        self._info_rect = None
+        if info:
+            box = self._render_info_box(info)
+            if box is not None:
+                self.screen.blit(box[0], box[1].topleft)
+                self._info_rect = box[1]
+        self._video_info_drawn = info
+        pygame.display.flip()
 
     def _finish_video(self) -> None:
         """The video ended on its own: release it, then tell the controller to advance."""
@@ -956,22 +976,31 @@ class PygameDisplayManager:
         Returns True if the screen was updated.
         """
         if self.video_playing or not self.screen or not pygame.display.get_surface():
-            return False
+            return False                              # a playing video paints its own info box
+        info = self._current_info()
         with self._voice_command_lock:
             voice = self._voice_command_text if time.time() < self._voice_overlay_until else None
             if self._voice_command_text and voice is None:
                 self._voice_command_text = None
-        wanted = (self._pending_countdown, voice)
+        wanted = (self._pending_countdown, voice, info)
         if wanted == self._drawn_overlays:
             return False
         try:
             with self._surface_lock:
                 if self._base_frame is None:
-                    if self._drawn_overlays != (None, None):
+                    if self._drawn_overlays != (None, None, None):
                         return False          # something else redrew; wait for the next slide
                     self._base_frame = self.screen.copy()
                 corner = pygame.Rect(max(0, self.screen_width - 420), 0, 420, 130)
-                self.screen.blit(self._base_frame, corner.topleft, corner)
+                restore = corner.copy()
+                if self._info_rect is not None:
+                    restore.union_ip(self._info_rect)        # the WHOLE old box, not just a corner
+                self._info_rect = None
+                info_box = self._render_info_box(info) if info else None
+                if info_box is not None:
+                    restore.union_ip(info_box[1])
+                restore = restore.clip(self.screen.get_rect())
+                self.screen.blit(self._base_frame, restore.topleft, restore)
                 if self._pending_countdown:
                     self._countdown_text = self.font.render(f"{self._pending_countdown}s", True, self.WHITE)
                     self._countdown_rect = self._countdown_text.get_rect(topright=(self.screen_width - 50, 50))
@@ -983,6 +1012,9 @@ class PygameDisplayManager:
                     self._last_countdown = self._pending_countdown
                 if voice:
                     self._draw_voice_command_overlay()
+                if info_box is not None:
+                    self.screen.blit(info_box[0], info_box[1].topleft)
+                    self._info_rect = info_box[1]
                 pygame.display.flip()
             self._drawn_overlays = wanted
             return True
@@ -1025,7 +1057,74 @@ class PygameDisplayManager:
         self._countdown_rect = None
         self._pending_countdown = None
         self._base_frame = None
-        self._drawn_overlays = (None, None)
+        self._drawn_overlays = (None, None, None)
+        with self._info_lock:                  # a new slide dismisses the info box
+            self._info_lines = None
+        self._info_rect = None
+        self._video_info_drawn = None
+
+    # ---- on-frame info box (health summary) ---------------------------------------------------
+    INFO_MAX_LINES = 12
+    INFO_MAX_CHARS = 80
+    INFO_BG = (20, 20, 28)
+    INFO_BORDER = (200, 200, 200)
+
+    @classmethod
+    def _clean_info_line(cls, text) -> str:
+        text = ''.join(ch if ch.isprintable() else ' ' for ch in str(text))
+        text = ' '.join(text.split())
+        return text if len(text) <= cls.INFO_MAX_CHARS else text[:cls.INFO_MAX_CHARS - 3] + '...'
+
+    def show_info_overlay(self, lines, seconds: float = 15) -> None:
+        """Show a read-only text box. Safe from any thread: it only stores state; the main loop
+        draws it (tick_overlays for photos, tick_video for videos). Cleared by a new slide."""
+        clean = tuple(self._clean_info_line(l) for l in list(lines)[:self.INFO_MAX_LINES])
+        with self._info_lock:
+            self._info_lines = clean or None
+            self._info_until = self._clock() + float(seconds)
+
+    def clear_info_overlay(self) -> None:
+        """Dismiss the info box (stores state only; any thread)."""
+        with self._info_lock:
+            self._info_lines = None
+
+    def _current_info(self):
+        """The lines to show right now, or None (expires the box when its time is up)."""
+        with self._info_lock:
+            if self._info_lines is not None and self._clock() >= self._info_until:
+                self._info_lines = None
+            return self._info_lines
+
+    def info_overlay_active(self) -> bool:
+        return self._current_info() is not None
+
+    def _render_info_box(self, lines):
+        """Render the box to a surface; returns (surface, rect) or None. Main thread only."""
+        try:
+            font = self._get_font(26)
+            pad = 14
+            max_w = max(100, self.screen_width - 80 - 2 * pad)
+            surfs = []
+            for line in lines:
+                text = line
+                surf = font.render(text, True, self.WHITE)
+                while surf.get_width() > max_w and len(text) > 4:
+                    text = text[:-4] + '...'
+                    surf = font.render(text, True, self.WHITE)
+                surfs.append(surf)
+            line_h = font.get_linesize()
+            w = max(s.get_width() for s in surfs) + 2 * pad
+            h = line_h * len(surfs) + 2 * pad
+            box = pygame.Surface((w, h))
+            box.fill(self.INFO_BG)
+            pygame.draw.rect(box, self.INFO_BORDER, box.get_rect(), 2)
+            for i, surf in enumerate(surfs):
+                box.blit(surf, (pad, pad + i * line_h))
+            rect = box.get_rect(topleft=(40, 40)).clip(self.screen.get_rect())
+            return box, rect
+        except Exception as e:
+            self.logger.error(f"Error rendering info overlay: {e}")
+            return None
 
     # REMOVED: Duplicate _add_video_overlays method that overrides the proper one above
     

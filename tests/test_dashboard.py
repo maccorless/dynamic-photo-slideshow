@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -269,6 +270,180 @@ class PageSafetyTests(unittest.TestCase):
                        "setAttribute('on", 'setAttribute("on'):
             self.assertNotIn(banned, PAGE)
         self.assertIsNone(re.search(r"\.on\w+\s*=\s*['\"]", PAGE))
+
+
+# ---- on-frame health overlay (key h), headless display + controller -------------------------------
+try:
+    import test_integration_headless as th
+    import pygame
+    HAVE_HEADLESS = th.HAVE_DEPS
+except ImportError:
+    HAVE_HEADLESS = False
+
+
+class FakeKey:
+    def __init__(self, k):
+        self.keysym = k
+
+
+@unittest.skipUnless(HAVE_HEADLESS, "pygame/Pillow not installed")
+class HealthOverlayTests(unittest.TestCase):
+    setUpClass = th.HeadlessSlideshowTests.setUpClass
+    tearDownClass = th.HeadlessSlideshowTests.tearDownClass
+    show_next = th.HeadlessSlideshowTests.show_next
+    make_clip = th.HeadlessSlideshowTests.make_clip
+    tearDown = th.HeadlessSlideshowTests.tearDown
+
+    def setUp(self):
+        th.HeadlessSlideshowTests.setUp(self)
+        self.cfg.config["PHOTO_TIMER"] = 5
+        self.now = [1000.0]
+        self.display._clock = lambda: self.now[0]
+        self.show_next()
+        self.c.current_timer_manager.cancel_all_timers(wait_for_threads=True)
+        self.display.tick_overlays()
+
+    def frame(self):
+        return pygame.image.tobytes(pygame.display.get_surface(), "RGB")
+
+    def surface_of(self, data):
+        return pygame.image.frombytes(data, pygame.display.get_surface().get_size(), "RGB")
+
+    def test_h_draws_box_and_second_h_restores_whole_frame_exactly(self):
+        clean = self.frame()
+        self.c._handle_key_event(FakeKey("h"))
+        self.assertTrue(self.display.tick_overlays())
+        r = self.display._info_rect
+        self.assertIsNotNone(r)
+        self.assertNotEqual(pygame.image.tobytes(pygame.display.get_surface().subsurface(r).copy(), "RGB"),
+                            pygame.image.tobytes(self.surface_of(clean).subsurface(r).copy(), "RGB"))
+        self.c._handle_key_event(FakeKey("h"))
+        self.assertTrue(self.display.tick_overlays())
+        self.assertEqual(self.frame(), clean, "dismiss left residue on the frame")
+
+    def test_whole_box_is_restored_even_with_countdown_and_voice_overlays(self):
+        clean = self.frame()
+        self.display._pending_countdown = 3
+        self.display.show_voice_command_overlay("next")
+        self.c._handle_key_event(FakeKey("h"))
+        self.display.tick_overlays()
+        self.c._handle_key_event(FakeKey("h"))
+        self.display._pending_countdown = None
+        self.display._voice_overlay_until = 0
+        self.display.tick_overlays()
+        self.assertEqual(self.frame(), clean)
+
+    def test_auto_clears_after_15_seconds_with_fake_time(self):
+        clean = self.frame()
+        self.c._handle_key_event(FakeKey("h"))
+        self.display.tick_overlays()
+        self.assertNotEqual(self.frame(), clean)
+        self.now[0] += 14.0
+        self.assertFalse(self.display.tick_overlays())
+        self.assertNotEqual(self.frame(), clean)
+        self.now[0] += 1.5
+        self.assertTrue(self.display.tick_overlays())
+        self.assertEqual(self.frame(), clean)
+        self.assertFalse(self.display.info_overlay_active())
+
+    def test_background_thread_only_stores_state(self):
+        import threading
+        calls = []
+        real_flip = pygame.display.flip
+        pygame.display.flip = lambda: calls.append(threading.current_thread()) or real_flip()
+        try:
+            clean = self.frame()
+            t = threading.Thread(target=lambda: self.c.toggle_health_overlay())
+            t.start(); t.join()
+            self.assertEqual(calls, [])
+            self.assertEqual(self.frame(), clean)
+            self.assertTrue(self.display.tick_overlays())
+            self.assertEqual(calls, [threading.main_thread()])
+        finally:
+            pygame.display.flip = real_flip
+
+    def test_slide_change_under_open_overlay_resets_it(self):
+        self.c._handle_key_event(FakeKey("h"))
+        self.display.tick_overlays()
+        self.assertTrue(self.display.info_overlay_active())
+        self.show_next()
+        self.c.current_timer_manager.cancel_all_timers(wait_for_threads=True)
+        self.assertFalse(self.display.info_overlay_active())
+        self.assertIsNone(self.display._info_rect)
+        shown = self.frame()
+        self.display.tick_overlays()
+        self.assertEqual(self.frame(), shown, "stale overlay painted over the new slide")
+        self.c._handle_key_event(FakeKey("h"))         # and it can be opened again afterwards
+        self.assertTrue(self.display.tick_overlays())
+        self.assertNotEqual(self.frame(), shown)
+
+    def test_h_ignored_while_input_is_blocked_but_works_when_not(self):
+        from main_pygame import PygameSlideshowController
+        app = PygameSlideshowController(self.cfg, self.pm, self.display, self.paths)
+        app.controller = self.c
+        self.display.set_controller_reference(self.c)
+        self.display.cleanup = lambda: None           # keep pygame alive after the loop exits
+
+        def one_pass():
+            passes = [1]
+            self.display.is_running = lambda: bool(passes.pop()) if passes else False
+            pygame.event.clear()
+            pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_h, mod=0, unicode="h"))
+            app._pygame_event_loop(lambda e: self.c._handle_key_event(e))
+        app.input_blocked = True
+        one_pass()
+        self.assertFalse(self.display.info_overlay_active())
+        app.input_blocked = False
+        one_pass()
+        self.assertTrue(self.display.info_overlay_active())
+
+    def test_lines_are_short_capped_and_sanitised(self):
+        self.pm.blocklist.add("ux", "evil\x1b[31m\x07" + "N" * 300 + ".jpg")
+        for i in range(8):
+            self.pm.blocklist.add(f"b{i}", f"blocked{i}.jpg")
+        self.c.toggle_health_overlay()
+        lines = self.display._info_lines
+        self.assertLessEqual(len(lines), 12)
+        self.assertTrue(any("Library" in l for l in lines))
+        for l in lines:
+            self.assertLessEqual(len(l), 80)
+            self.assertTrue(all(ch.isprintable() for ch in l), repr(l))
+        self.assertLessEqual(sum(1 for l in lines if ".jpg" in l.lower()), 5)
+
+    def test_h_works_during_a_video_and_dismisses(self):
+        clip = self.make_clip(2.0)
+        d = self.display
+        self.assertTrue(d.play_video(clip, 6, None))
+        self.c.current_slide = {"type": "video", "photos": [], "slide_timer": 6}
+        d.tick_video()
+        self.assertTrue(d.video_playing)
+        self.c._handle_key_event(FakeKey("h"))
+        d.tick_video()
+        r = d._info_rect
+        self.assertIsNotNone(r)
+        probe = (r.x + 4, r.y + 4)
+        surf = pygame.display.get_surface()
+        self.assertEqual(surf.get_at(probe)[:3], tuple(d.INFO_BG[:3]))
+        self.c._handle_key_event(FakeKey("h"))
+        d.tick_video()
+        self.assertNotEqual(surf.get_at(probe)[:3], tuple(d.INFO_BG[:3]))
+        self.assertTrue(d.video_playing)
+        d.stop_video()
+
+    def test_h_works_on_a_paused_video_without_ending_it(self):
+        clip = self.make_clip(2.0)
+        d = self.display
+        self.assertTrue(d.play_video(clip, 6, None))
+        d.tick_video()
+        self.c.is_paused = True
+        d.set_controller_reference(self.c)
+        d.tick_video()
+        self.c._handle_key_event(FakeKey("h"))
+        d.tick_video()
+        self.assertTrue(d.video_playing)
+        r = d._info_rect
+        self.assertEqual(pygame.display.get_surface().get_at((r.x + 4, r.y + 4))[:3], tuple(d.INFO_BG[:3]))
+        d.stop_video()
 
 
 if __name__ == "__main__":

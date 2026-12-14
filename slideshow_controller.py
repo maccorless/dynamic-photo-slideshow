@@ -1387,6 +1387,8 @@ class SlideshowController:
                 self.block_current_slide()       # never show this photo again
             elif key == 'u':
                 self.undo_last_block()
+            elif key == 'h':
+                self.toggle_health_overlay()
             
         except Exception as e:
             self.logger.error(f"Error handling key event: {e}")
@@ -1797,6 +1799,35 @@ class SlideshowController:
             "locked": trim(problems["locked"]),
             "blocked": pm.blocklist.entries()[:cap],
         }
+
+    HEALTH_OVERLAY_SECONDS = 15
+
+    def health_overlay_lines(self) -> List[str]:
+        """At most 12 short text lines summarising library health (read-only)."""
+        st = self.get_stats()
+        lines = ["Photo library health",
+                 f"Library: {st['library']} photos",
+                 f"Shown: today {st['shown_today']}, 7d {st['shown_7d']}, total {st['shown_total']}",
+                 f"Never shown: {st['never_shown']}",
+                 f"Quarantined {len(st['quarantined'])}, failing {len(st['failing'])}, "
+                 f"locked {len(st['locked'])}, blocked {len(st['blocked'])}"]
+        for status in ("quarantined", "failing", "locked", "blocked"):
+            for row in st[status]:
+                if len(lines) >= 10:
+                    break
+                lines.append(f"{status}: {(row or {}).get('filename') or (row or {}).get('uuid') or '?'}")
+        return lines[:12]
+
+    def toggle_health_overlay(self) -> None:
+        """Key h: show the health summary on the frame, or dismiss it if already showing.
+        Only stores state on the display manager; drawing happens on the main thread."""
+        dm = getattr(self, 'display_manager', None)
+        if dm is None or not hasattr(dm, 'show_info_overlay'):
+            return
+        if dm.info_overlay_active():
+            dm.clear_info_overlay()
+        else:
+            dm.show_info_overlay(self.health_overlay_lines(), seconds=self.HEALTH_OVERLAY_SECONDS)
 
     # ---- status for the remote page / health file -------------------------------------------
     def get_status(self) -> Dict[str, Any]:

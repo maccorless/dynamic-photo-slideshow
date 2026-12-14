@@ -301,6 +301,7 @@ class PygameSlideshowController:
             pygame.K_q: 'q',
             pygame.K_x: 'x',   # never show this photo again
             pygame.K_u: 'u',   # undo the last never-show
+            pygame.K_h: 'h',   # health summary overlay
         }
         
         if pygame_event.key in key_mapping:
