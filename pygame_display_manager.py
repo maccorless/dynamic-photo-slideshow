@@ -4,6 +4,7 @@ Handles pygame-based fullscreen display with video playback support.
 """
 
 import pygame
+import errno
 import logging
 import os
 import time
@@ -107,6 +108,7 @@ class PygameDisplayManager:
         self._surface_lock = threading.Lock()
         
         # Test mode for simulating video failures
+        self.last_display_failures = []   # (photo_or_video_dict, reason, error_text) from the last display call
         self._test_video_failure_mode = False
         self._test_failure_type = None  # 'load', 'codec', 'playback'
         
@@ -171,248 +173,205 @@ class PygameDisplayManager:
         self.settings_window = SettingsWindow(self.screen, settings_manager, controller)
         self.logger.debug("Settings window initialized with shared settings manager and controller")
     
-    def display_photo(self, photo_data, location_string: Optional[str] = None, slideshow_timer: Optional[int] = None) -> None:
-        """Display a photo using pygame."""
+    # ---- failure reporting -----------------------------------------------------------------
+    @staticmethod
+    def _classify_failure(exc: BaseException, path: Optional[str] = None) -> str:
+        """Map an exception raised while opening/decoding a photo to a failure reason."""
+        if isinstance(exc, MemoryError):
+            return 'memory'
+        if isinstance(exc, OSError):
+            code = getattr(exc, 'errno', None)
+            if code in (errno.EIO, errno.ETIMEDOUT, errno.EHOSTDOWN, errno.ENOTCONN):
+                return 'transient'
+            if code == errno.ENOENT or isinstance(exc, FileNotFoundError):
+                return 'transient' if PygameDisplayManager._mount_vanished(path) else 'file_missing'
+        return 'load_failed'
+
+    @staticmethod
+    def _mount_vanished(path: Optional[str]) -> bool:
+        """True if path lives under a /Volumes mount point that is no longer there."""
+        if not path:
+            return False
+        parts = os.path.abspath(path).split(os.sep)
+        if len(parts) > 3 and parts[1] == 'Volumes':
+            return not os.path.isdir(os.sep.join(parts[:3]))
+        return False
+
+    def _record_failure(self, photo_data, reason: str, text: str) -> None:
+        self.last_display_failures.append((photo_data, reason, text))
+
+    def _safe_error_message(self, message: str) -> None:
+        try:
+            self._display_error_message(message)
+        except Exception as e:
+            self.logger.error(f"Could not draw error message: {e}")
+
+    def _prepare_photo(self, photo_data: Dict[str, Any], avail_w: int, avail_h: int, tag: str):
+        """Resolve, decode and scale one photo. Returns (surface, new_w, new_h) or None.
+
+        On failure the reason is recorded in last_display_failures and an on-screen message is
+        NOT drawn here (the caller decides)."""
+        photo_path = photo_data.get('path')
+        try:
+            if (not photo_path or not os.path.exists(photo_path)) and photo_data.get('needs_export'):
+                self.logger.info(f"[{tag}] Photo needs export from iCloud, attempting download...")
+                exported_path = None
+                if hasattr(self, 'controller') and self.controller and hasattr(self.controller, 'photo_manager'):
+                    exported_path = self.controller.photo_manager._export_photo_temporarily(photo_data)
+                if not exported_path:
+                    self.logger.error(f"[{tag}] Failed to export photo from iCloud (filename: {photo_data.get('filename', 'unknown')}, uuid: {photo_data.get('uuid', 'unknown')})")
+                    self._record_failure(photo_data, 'export_failed', 'iCloud export returned no file')
+                    return None
+                photo_path = exported_path
+                photo_data['path'] = exported_path
+
+            if not photo_path or not os.path.exists(photo_path):
+                self.logger.error(f"[{tag}] Photo path not found: {photo_path}")
+                reason = 'transient' if self._mount_vanished(photo_path) else 'file_missing'
+                self._record_failure(photo_data, reason, f"path not found: {photo_path}")
+                return None
+
+            try:
+                pil_image = Image.open(photo_path)
+            except Exception as e:
+                if (photo_path.lower().endswith('.heic') and not HEIC_SUPPORTED
+                        and self._classify_failure(e, photo_path) == 'load_failed'):
+                    self.logger.error(f"[{tag}] HEIC support not available for: {os.path.basename(photo_path)}")
+                    self._record_failure(photo_data, 'unsupported', 'HEIC support not available')
+                    return None
+                raise
+
+            pil_image = self._normalize_image(pil_image)
+            img_w, img_h = pil_image.size
+            scale = min(avail_w / img_w, avail_h / img_h)
+            new_w = int(img_w * scale)
+            new_h = int(img_h * scale)
+            photo_data['pil_size'] = (img_w, img_h)
+            pil_image = pil_image.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            pygame_image = pygame.image.fromstring(pil_image.tobytes(), pil_image.size, pil_image.mode)
+            return pygame_image, new_w, new_h
+        except Exception as e:
+            reason = self._classify_failure(e, photo_path)
+            self.logger.error(f"[{tag}] Failed to load photo ({reason}): {type(e).__name__}: {e}")
+            self._record_failure(photo_data, reason, f"{type(e).__name__}: {e}")
+            return None
+
+    def display_photo(self, photo_data, location_string: Optional[str] = None, slideshow_timer: Optional[int] = None) -> bool:
+        """Display a photo (or a pair) using pygame.
+
+        Returns True only if every photo in the slide was drawn. Per-photo failures are left in
+        self.last_display_failures as (photo_dict, reason, error_text), reset on every call. Errors
+        after a successful decode (overlays, fades) are logged but never reported as photo failures.
+        """
+        self.last_display_failures = []
         self._end_video()                      # a photo replaces any video still playing
         # Handle None location_string for compatibility
         if location_string is None:
             location_string = ""
 
-        # Reset countdown state for new slide
-        self._reset_countdown_state()
-
-        # Fade out current slide before rendering new one
-        transition = self.config.get('TRANSITION_EFFECT', 'fade')
-        fade_duration = self.config.get('TRANSITION_DURATION', 500) if transition != 'cut' else 0
-        self.fade_out(fade_duration)
-
         try:
+            # Reset countdown state for new slide
+            self._reset_countdown_state()
+
+            # Fade out current slide before rendering new one
+            transition = self.config.get('TRANSITION_EFFECT', 'fade')
+            fade_duration = self.config.get('TRANSITION_DURATION', 500) if transition != 'cut' else 0
+            self.fade_out(fade_duration)
+
             if isinstance(photo_data, list) and len(photo_data) == 2:
-                self._display_paired_photos(photo_data, location_string, slideshow_timer)
-            else:
-                self._display_single_photo(photo_data, location_string, slideshow_timer)
+                return self._display_paired_photos(photo_data, location_string, slideshow_timer)
+            return self._display_single_photo(photo_data, location_string, slideshow_timer)
         except Exception as e:
+            # Not a decode problem (those are handled per photo), so the photo is not penalised.
             self.logger.error(f"Error in display_photo: {e}")
-            self._display_error_message(f"Cannot load image: {os.path.basename(photo_data.get('path', 'Unknown'))}")
-    
-    def _display_single_photo(self, photo_data: Dict[str, Any], location_string: Optional[str], slideshow_timer: Optional[int] = None) -> None:
-        """Display a single photo with overlays."""
+            name = photo_data.get('path', 'Unknown') if isinstance(photo_data, dict) else 'Unknown'
+            self._safe_error_message(f"Cannot load image: {os.path.basename(str(name))}")
+            return True
+
+    def _display_single_photo(self, photo_data: Dict[str, Any], location_string: Optional[str], slideshow_timer: Optional[int] = None) -> bool:
+        """Display a single photo with overlays. False if the photo could not be decoded."""
+        prepared = self._prepare_photo(photo_data, self.screen_width, self.screen_height, 'SINGLE-DISPLAY')
+        if prepared is None:
+            _, reason, _ = self.last_display_failures[-1]
+            if reason == 'export_failed':
+                self._safe_error_message(f"Cannot download from iCloud: {os.path.basename(str(photo_data.get('filename', 'Unknown')))}")
+            elif reason == 'unsupported':
+                self._safe_error_message(f"HEIC not supported: {os.path.basename(str(photo_data.get('path', 'Unknown')))}")
+            else:
+                self._safe_error_message(f"Cannot load image: {os.path.basename(str(photo_data.get('path') or photo_data.get('filename', 'Unknown')))}")
+            return False
+
+        pygame_image, new_w, new_h = prepared
         try:
-            photo_path = photo_data.get('path')
-            
-            # Handle photos that need to be exported from iCloud
-            if (not photo_path or not os.path.exists(photo_path)) and photo_data.get('needs_export'):
-                self.logger.info(f"[SINGLE-DISPLAY] Photo needs export from iCloud, attempting download...")
-                if hasattr(self, 'controller') and self.controller and hasattr(self.controller, 'photo_manager'):
-                    exported_path = self.controller.photo_manager._export_photo_temporarily(photo_data)
-                    if exported_path:
-                        self.logger.info(f"[SINGLE-DISPLAY] Successfully exported photo from iCloud: {exported_path}")
-                        photo_path = exported_path
-                        photo_data['path'] = exported_path
-                    else:
-                        self.logger.error(f"[SINGLE-DISPLAY] Failed to export photo from iCloud (filename: {photo_data.get('filename', 'unknown')}, uuid: {photo_data.get('uuid', 'unknown')})")
-                        self._display_error_message(f"Cannot download from iCloud: {os.path.basename(photo_data.get('filename', 'Unknown'))}")
-                        return
-                else:
-                    self.logger.error(f"[SINGLE-DISPLAY] Cannot export photo - no photo_manager available")
-                    self._display_error_message(f"Cannot download from iCloud: {os.path.basename(photo_data.get('filename', 'Unknown'))}")
-                    return
-            
-            # Final check - if still no valid path, show error
-            if not photo_path or not os.path.exists(photo_path):
-                self.logger.error(f"Photo path not found: {photo_path}")
-                return
-            
-            # Load and process image with HEIC support
-            try:
-                pil_image = Image.open(photo_path)
-            except Exception as e:
-                if photo_path.lower().endswith('.heic') and not HEIC_SUPPORTED:
-                    self.logger.error(f"HEIC support not available for: {os.path.basename(photo_path)}")
-                    self._display_error_message(f"HEIC not supported: {os.path.basename(photo_path)}")
-                    return
-                else:
-                    raise e
-            
-            pil_image = self._normalize_image(pil_image)
-            
-            # Resize image to fit screen while maintaining aspect ratio
-            img_w, img_h = pil_image.size
-            scale = min(self.screen_width / img_w, self.screen_height / img_h)
-            new_w = int(img_w * scale)
-            new_h = int(img_h * scale)
-            
-            pil_image = pil_image.resize((new_w, new_h), Image.Resampling.LANCZOS)
-            
-            # Convert PIL image to pygame surface
-            image_string = pil_image.tobytes()
-            pygame_image = pygame.image.fromstring(image_string, pil_image.size, pil_image.mode)
-            
-            # Calculate position to center image
             x = (self.screen_width - new_w) // 2
             y = (self.screen_height - new_h) // 2
-            
-            # Clear screen and display image
             self.screen.fill(self.BLACK)
             self.screen.blit(pygame_image, (x, y))
-            
-            # Add overlays
             self._add_photo_overlays(photo_data, location_string, x, y, new_w, new_h)
-            
-            # Check if we need to show stopped overlay after photo display
             self._refresh_stopped_overlay()
-            
-            # Add countdown timer if slideshow_timer is provided (render AFTER stopped overlay)
             if slideshow_timer and slideshow_timer > 0:
-                # Reset countdown start time for new photo
                 self._countdown_start_time = time.time()
-                # Don't render here - let main loop handle it for consistency
-            
-            # Update display with optional fade-in
             transition = self.config.get('TRANSITION_EFFECT', 'fade')
             fade_duration = self.config.get('TRANSITION_DURATION', 500) if transition != 'cut' else 0
             self.fade_in(fade_duration)
-
         except Exception as e:
-            self.logger.error(f"Error displaying single photo: {e}")
-            self._display_error_message(f"Cannot load image: {os.path.basename(photo_data.get('path', 'Unknown'))}")
-    
-    def _display_paired_photos(self, photo_data_list: List[Dict[str, Any]], location_string: Optional[str], slideshow_timer: Optional[int] = None) -> None:
-        """Display two photos side by side."""
+            # Decoded fine; drawing extras failed. Not the photo's fault.
+            self.logger.error(f"Error drawing single photo overlays/fade: {e}")
+        return True
+
+    def _display_paired_photos(self, photo_data_list: List[Dict[str, Any]], location_string: Optional[str], slideshow_timer: Optional[int] = None) -> bool:
+        """Display two photos side by side. False if either could not be decoded."""
+        if len(photo_data_list) != 2:
+            self.logger.error("Paired photos must contain exactly 2 photos")
+            return False
+
+        self.screen.fill(self.BLACK)
+        available_width = self.screen_width // 2
+        available_height = self.screen_height
+
+        prepared = [self._prepare_photo(p, available_width, available_height, f'PAIRED-DISPLAY {i+1}')
+                    for i, p in enumerate(photo_data_list)]
+        if any(item is None for item in prepared):
+            self._safe_error_message("Cannot load paired images")
+            return False
+
         try:
-            if len(photo_data_list) != 2:
-                self.logger.error("Paired photos must contain exactly 2 photos")
-                return
-            
-            # Debug logging for paired photo display
-            self.logger.debug(f"[PAIRED-DISPLAY] Starting paired photo display")
-            self.logger.debug(f"[PAIRED-DISPLAY] Photo 1: {photo_data_list[0].get('path')} (filename: {photo_data_list[0].get('filename', 'unknown')}, uuid: {photo_data_list[0].get('uuid', 'unknown')})")
-            self.logger.debug(f"[PAIRED-DISPLAY] Photo 2: {photo_data_list[1].get('path')} (filename: {photo_data_list[1].get('filename', 'unknown')}, uuid: {photo_data_list[1].get('uuid', 'unknown')})")
-            
-            # Clear screen
-            self.screen.fill(self.BLACK)
-            
-            # Calculate available space for each photo (split screen)
-            available_width = self.screen_width // 2
-            available_height = self.screen_height
-            
-            for i, photo_data in enumerate(photo_data_list):
-                photo_path = photo_data.get('path')
-                
-                # Handle photos that need to be exported from iCloud
-                if (not photo_path or not os.path.exists(photo_path)) and photo_data.get('needs_export'):
-                    self.logger.info(f"[PAIRED-DISPLAY] Photo {i+1} needs export from iCloud, attempting download...")
-                    if hasattr(self, 'controller') and self.controller and hasattr(self.controller, 'photo_manager'):
-                        exported_path = self.controller.photo_manager._export_photo_temporarily(photo_data)
-                        if exported_path:
-                            self.logger.info(f"[PAIRED-DISPLAY] Successfully exported photo {i+1} from iCloud: {exported_path}")
-                            photo_path = exported_path
-                            photo_data['path'] = exported_path
-                        else:
-                            self.logger.error(f"[PAIRED-DISPLAY] Failed to export photo {i+1} from iCloud (filename: {photo_data.get('filename', 'unknown')}, uuid: {photo_data.get('uuid', 'unknown')})")
-                            continue
-                    else:
-                        self.logger.error(f"[PAIRED-DISPLAY] Cannot export photo {i+1} - no photo_manager available")
-                        continue
-                
-                # Final check - if still no valid path, skip this photo
-                if not photo_path or not os.path.exists(photo_path):
-                    self.logger.error(f"[PAIRED-DISPLAY] Photo {i+1} path not found or doesn't exist: {photo_path} (filename: {photo_data.get('filename', 'unknown')}, uuid: {photo_data.get('uuid', 'unknown')})")
-                    continue
-                
-                # Load and process image with HEIC support
-                try:
-                    pil_image = Image.open(photo_path)
-                    self.logger.debug(f"[PAIRED-DISPLAY] Successfully loaded photo {i+1}: {os.path.basename(photo_path)}")
-                    self.logger.debug(f"[PAIRED-DISPLAY] PIL image {i+1} mode={pil_image.mode}, size={pil_image.size}")
-                except Exception as e:
-                    if photo_path.lower().endswith('.heic') and not HEIC_SUPPORTED:
-                        self.logger.error(f"[PAIRED-DISPLAY] HEIC support not available for photo {i+1}: {os.path.basename(photo_path)}")
-                        continue
-                    else:
-                        self.logger.error(f"[PAIRED-DISPLAY] Failed to load photo {i+1}: {e}")
-                        raise e
-                
-                pil_image = self._normalize_image(pil_image)
-                
-                # Resize to fit half screen
-                img_w, img_h = pil_image.size
-                scale = min(available_width / img_w, available_height / img_h)
-                new_w = int(img_w * scale)
-                new_h = int(img_h * scale)
-                
-                # Store original dimensions for overlay calculations
-                photo_data['pil_size'] = (img_w, img_h)
-                
-                pil_image = pil_image.resize((new_w, new_h), Image.Resampling.LANCZOS)
-                
-                # Convert to pygame surface
-                image_string = pil_image.tobytes()
-                pygame_image = pygame.image.fromstring(image_string, pil_image.size, pil_image.mode)
-                self.logger.debug(f"[PAIRED-DISPLAY] Pygame surface {i+1} created: {pygame_image.get_size()}")
-                
-                # Calculate position (left or right half)
-                if i == 0:  # Left photo
+            for i, (pygame_image, new_w, new_h) in enumerate(prepared):
+                if i == 0:
                     x = (available_width - new_w) // 2
-                else:  # Right photo
+                else:
                     x = available_width + (available_width - new_w) // 2
-                
                 y = (self.screen_height - new_h) // 2
-                
-                # Display image
                 self.screen.blit(pygame_image, (x, y))
-                self.logger.debug(f"[PAIRED-DISPLAY] Blitted photo {i+1} at position ({x}, {y})")
-            
-            # Add overlays for each photo individually with proper positioning
+
             for i, photo_data in enumerate(photo_data_list):
-                # Use the exact same calculations as the image display above
-                img_w, img_h = photo_data.get('pil_size', (photo_data.get('width', 1), photo_data.get('height', 1)))
-                
-                scale = min(available_width / img_w, available_height / img_h)
-                new_w = int(img_w * scale)
-                new_h = int(img_h * scale)
-                
-                # Calculate position (left or right half) - exact same logic as image display
-                if i == 0:  # Left photo
+                _, new_w, new_h = prepared[i]
+                if i == 0:
                     x = (available_width - new_w) // 2
-                else:  # Right photo
+                else:
                     x = available_width + (available_width - new_w) // 2
-                
                 y = (self.screen_height - new_h) // 2
-                
-                # Get individual location for this specific photo
-                # First try photo's own location_string, then fall back to shared location
+
                 individual_location = photo_data.get('location_string')
                 if not individual_location and hasattr(self, 'controller') and self.controller:
-                    # Get location string specifically for this photo
                     try:
                         individual_location = self.controller._get_location_string(photo_data)
                     except Exception:
                         individual_location = location_string
                 else:
                     individual_location = individual_location or location_string
-                
-                # Add overlay for this specific photo
+
                 self._add_photo_overlays(photo_data, individual_location, x, y, new_w, new_h)
-            
-            # Check if we need to show stopped overlay after photo display
+
             self._refresh_stopped_overlay()
-            
-            # Add countdown timer if slideshow_timer is provided (render AFTER stopped overlay)
             if slideshow_timer and slideshow_timer > 0:
-                # Reset countdown start time for new photo
                 self._countdown_start_time = time.time()
-                # Don't render here - let main loop handle it for consistency
-            
-            # Update display with optional fade-in
             transition = self.config.get('TRANSITION_EFFECT', 'fade')
             fade_duration = self.config.get('TRANSITION_DURATION', 500) if transition != 'cut' else 0
             self.fade_in(fade_duration)
-            self.logger.debug(f"[PAIRED-DISPLAY] Completed paired photo display")
-
         except Exception as e:
-            self.logger.error(f"Error displaying paired photos: {e}")
-            self._display_error_message("Cannot load paired images")
+            self.logger.error(f"Error drawing paired photo overlays/fade: {e}")
+        return True
     
     def play_video(self, video_path: str, max_duration: int = 15, completion_callback=None,
                    overlays: List[Dict[str, Any]] = None, video_metadata: Dict[str, Any] = None) -> bool:
@@ -424,6 +383,8 @@ class PygameDisplayManager:
         controller skips to the next slide (no blocking error screen, no double skip).
         """
         video = None
+        simulated = False
+        self.last_display_failures = []
         try:
             self.logger.debug(f"Playing video: {os.path.basename(video_path)}")
             self._end_video()                                  # whatever was playing, without its callback
@@ -432,6 +393,7 @@ class PygameDisplayManager:
 
             if self._test_video_failure_mode and self._test_failure_type in ('load', 'codec'):
                 self.logger.warning("[VIDEO-TEST-MODE] Simulating video load failure")
+                simulated = True
                 raise ValueError(f"Test mode: simulated {self._test_failure_type} failure")
 
             video = Video(video_path)
@@ -473,6 +435,11 @@ class PygameDisplayManager:
             self.current_video = None
             self.video_playing = False
             self._video = None
+            reason = 'test' if simulated else self._classify_failure(e, video_path)
+            if reason == 'load_failed' and not os.path.exists(video_path):
+                reason = 'transient' if self._mount_vanished(video_path) else 'file_missing'
+            self._record_failure(video_metadata if video_metadata is not None else {'path': video_path},
+                                 reason, f"{type(e).__name__}: {e}")
             return False
 
     def tick_video(self) -> bool:
