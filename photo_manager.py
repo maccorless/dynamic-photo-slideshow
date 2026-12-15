@@ -654,7 +654,14 @@ class PhotoManager:
         """Load the full photo list (album + filters, exactly like startup) WITHOUT touching the
         live cache, so it is safe to call from a background thread. Hand the result to
         stage_replacement()."""
-        return self._make_scratch_manager().load_photos()
+        photos = self._make_scratch_manager().load_photos()
+        if photos:
+            self.mark_library_checked()
+        return photos
+
+    def mark_library_checked(self) -> None:
+        """Record that the Photos library was just queried (shown in Settings as 'last check')."""
+        self._last_refresh_check = datetime.now()
 
     def stage_replacement(self, new_photos) -> bool:
         """Offer a freshly loaded list from ANY thread; apply_staged() swaps it in on the main
@@ -1106,7 +1113,7 @@ class PhotoManager:
         return added
 
     def get_last_refresh_check(self) -> Optional[datetime]:
-        """When the library was last re-queried by the daily refresh (None if not yet)."""
+        """When the library was last queried: at startup, by a filter reload, or by the daily refresh."""
         return self._last_refresh_check
 
     def get_newest_photo_date(self) -> Optional[datetime]:

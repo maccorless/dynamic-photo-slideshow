@@ -344,6 +344,8 @@ def main() -> None:
         # Initialize photo manager and load photos
         photo_manager = PhotoManager(config, path_config)
         photos = photo_manager.load_photos()
+        if photos:
+            photo_manager.mark_library_checked()
 
         if not photos:
             display_manager.show_loading_screen("No photos found. Check album configuration.")

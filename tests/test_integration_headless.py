@@ -395,6 +395,26 @@ class HeadlessSlideshowTests(unittest.TestCase):
         self.c.periodic_maintenance(force=True)
         self.assertEqual(self.pm.get_photo_count(), 4)
 
+    def test_last_check_shows_a_date_and_time_once_the_library_was_queried(self):
+        self.assertIsNone(self.pm.get_last_refresh_check())
+        self.show_next()
+        app, sm = self.open_settings(); app._open_settings()
+        self.display.settings_window.hide()
+        self.pm.mark_library_checked()
+        stamp = self.pm.get_last_refresh_check()
+        self.assertIsNotNone(stamp)
+        app._open_settings()
+        labels = []
+        def walk(c):
+            for e in getattr(c, "elements", []) or []:
+                labels.append(getattr(e, "text", "") or "")
+                walk(e)
+        walk(self.display.settings_window.manager.get_root_container())
+        line = next((t for t in labels if "last check:" in t), "")
+        self.assertIn(str(stamp.year), line)
+        self.assertNotIn("at startup", line)
+        self.assertRegex(line, r"last check: [A-Z][a-z]{2} \d{1,2}, \d{4} \d{1,2}:\d{2} [AP]M")
+
     def test_unanalyzed_window_setting_is_in_the_filters_tab_and_applies_live(self):
         self.show_next()
         app, sm = self.open_settings()

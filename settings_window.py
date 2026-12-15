@@ -277,7 +277,7 @@ class SettingsWindow:
             newest = pm.get_newest_photo_date()
             newest_txt = newest.strftime("%b %d, %Y").replace(" 0", " ") if newest else "unknown"
             checked = pm.get_last_refresh_check()
-            checked_txt = checked.strftime("%b %d, %Y %I:%M %p") if checked else "at startup"
+            checked_txt = checked.strftime("%b %d, %Y %I:%M %p").replace(" 0", " ") if checked else "not yet"
             pygame_gui.elements.UILabel(
                 relative_rect=pygame.Rect(20, y, self.window_width - 80, 30),
                 text=f"Newest photo taken: {newest_txt}   (library checked daily; last check: {checked_txt})",
