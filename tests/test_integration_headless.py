@@ -369,6 +369,47 @@ class HeadlessSlideshowTests(unittest.TestCase):
         self.assertEqual(self.c.slide_history, [])
         self.assertTrue(self.show_next())                      # and the show carries on
 
+    def test_filter_reload_uses_the_full_loader_and_never_touches_the_live_cache(self):
+        """Changing a filter must reload album + filters exactly like startup (album-only photos
+        survive), via a scratch manager, never writing the live cache from the reload thread."""
+        import time
+        self.show_next()
+        app, sm = self.open_settings()
+        app._open_settings()
+        w = self.display.settings_window
+        full = make_library(self.dir / "full", 3, 1) if (self.dir / "full").mkdir() is None else []
+
+        class Scratch:
+            def load_photos(self_inner):
+                return full
+        calls = []
+        self.pm._make_scratch_manager = lambda: (calls.append(1), Scratch())[1]
+        live = self.pm.photos_cache
+        w._reload_photos_with_new_filters()
+        deadline = time.time() + 3
+        while self.pm._staged_cache is None and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(calls, [1], "reload must go through the scratch manager's full load_photos()")
+        self.assertIs(self.pm.photos_cache, live, "live cache replaced from the reload thread")
+        self.assertEqual(self.pm.get_photo_count(), 10)
+        self.c.periodic_maintenance(force=True)
+        self.assertEqual(self.pm.get_photo_count(), 4)
+
+    def test_unanalyzed_window_setting_is_in_the_filters_tab_and_applies_live(self):
+        self.show_next()
+        app, sm = self.open_settings()
+        app._open_settings()
+        w = self.display.settings_window
+        entry = next(wd for wd in w.setting_widgets.values()
+                     if getattr(wd, "setting_name", "") == "include_unanalyzed_recent_days")
+        self.assertEqual(entry.setting_group, "filters")
+        entry.set_text("14"); w._handle_integer_change(entry)
+        self.assertEqual(sm.get_setting("filters", "include_unanalyzed_recent_days"), 14)
+        self.assertEqual(self.c.config.get("include_unanalyzed_recent_days"), 14)
+        self.assertTrue(w._filter_reload_pending)
+        entry.set_text("366"); w._handle_integer_change(entry)        # above the allowed maximum
+        self.assertEqual(sm.get_setting("filters", "include_unanalyzed_recent_days"), 14)
+
     # ---- video: non-blocking playback ------------------------------------------------------------
     def make_clip(self, seconds=2.0):
         try:

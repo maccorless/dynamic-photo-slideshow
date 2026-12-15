@@ -344,7 +344,7 @@ class PhotoManager:
         A people filter can't match these (no faces detected, so no person assigned), which
         silently hides new photos until Photos catches up. Admit recent ones instead.
         """
-        days = self.config.get('include_unanalyzed_recent_days', 60) or 0
+        days = self.config.get('include_unanalyzed_recent_days', 7) or 0
         if days <= 0:
             return set()
         cutoff = datetime.now(timezone.utc) - timedelta(days=days)
@@ -650,6 +650,12 @@ class PhotoManager:
         return None
     
     # ---- replacing the photo list (filter changes) ---------------------------------------------
+    def load_photos_off_thread(self) -> List[Dict[str, Any]]:
+        """Load the full photo list (album + filters, exactly like startup) WITHOUT touching the
+        live cache, so it is safe to call from a background thread. Hand the result to
+        stage_replacement()."""
+        return self._make_scratch_manager().load_photos()
+
     def stage_replacement(self, new_photos) -> bool:
         """Offer a freshly loaded list from ANY thread; apply_staged() swaps it in on the main
         thread. An empty list is refused so a bad filter can't blank the frame."""

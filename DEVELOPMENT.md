@@ -61,6 +61,7 @@ To add a setting: add it to `DEFAULT_CONFIG` (+ validation), add it to the schem
 | `RECENT_SHUFFLE_ENABLED` | true | Recent photos appear more often (needs `SMART_SHUFFLE`) |
 | `RECENT_SHUFFLE_DAYS` | 30 | "Recent" = capture date within this many days (1-365) |
 | `RECENT_SHUFFLE_WEIGHT` | 3 | Copies of a recent photo per shuffle cycle (1-10; 1 = off) |
+| `include_unanalyzed_recent_days` | 7 | With a People filter, photos newer than this many days that Photos has not face-scanned yet are also shown (0-365; 0 = off). Faceless photos (scenery, screenshots) match too, so keep it short. In the Settings window's Filters tab; applies when Settings closes (the list is reloaded from album + filters, like startup). |
 | `log_level` | INFO | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
 
 ## Controls

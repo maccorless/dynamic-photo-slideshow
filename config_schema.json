@@ -276,6 +276,15 @@
           "description": "Show photos with these Apple Photos keywords (comma-separated). Matches any listed keyword.",
           "default": []
         },
+        "include_unanalyzed_recent_days": {
+          "type": "integer",
+          "label": "New Photos Not Yet Face-Scanned",
+          "description": "With a People filter, also show photos newer than this many days that Photos has not scanned for faces yet, so brand-new photos are not hidden. Photos with no faces (scenery, screenshots) match this window too, so keep it short. 0 = off. Applies when you close Settings.",
+          "default": 7,
+          "min": 0,
+          "max": 365,
+          "unit": "days"
+        },
         "FILTER_AND_OR": {
           "type": "enum",
           "label": "Combine Filters With",

@@ -618,7 +618,7 @@ class SettingsWindow:
             def reload_in_background():
                 try:
                     pm = self.controller.photo_manager
-                    new_photos = pm._load_photos_with_filters(log_search=True)
+                    new_photos = pm.load_photos_off_thread()
                     # Never touch the live cache from this thread: hand the result to the main loop.
                     if pm.stage_replacement(new_photos):
                         self.logger.info(f"Filter reload complete: {len(new_photos)} photos match new filters")

@@ -52,7 +52,7 @@ class SlideshowConfig:
         "max_year_percentage": 0.3,
         "cache_refresh_check_interval": 3600,
         "new_photo_check_interval": 86400,
-        "include_unanalyzed_recent_days": 60,  # people filter also admits recent photos Photos hasn't face-scanned yet (0 = off)
+        "include_unanalyzed_recent_days": 7,   # people filter also admits recent photos Photos hasn't face-scanned yet (0 = off; faceless photos match too, so keep it short)
         "NAV_HISTORY_SIZE": 100,
         # Shuffle & memories
         "SMART_SHUFFLE": True,             # show every photo once before any repeats
@@ -217,7 +217,7 @@ class SlideshowConfig:
         elif key in self.STRING_LIST_KEYS:
             return isinstance(value, list) and all(isinstance(v, str) for v in value)
         elif key == "include_unanalyzed_recent_days":
-            return self._is_int(value) and value >= 0
+            return self._is_int(value) and 0 <= value <= 365
         elif key in self.POSITIVE_INT_KEYS:
             return self._is_int(value) and value > 0
         elif key in ("SCHEDULE_SLEEP_START", "SCHEDULE_SLEEP_END"):
