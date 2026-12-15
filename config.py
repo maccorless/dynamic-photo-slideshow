@@ -61,6 +61,7 @@ class SlideshowConfig:
         "RECENT_SHUFFLE_WEIGHT": 3,        # recent photos appear this many times per cycle
         "ON_THIS_DAY_MODE": "off",         # off | mixed (some memories) | only (memories only)
         "ON_THIS_DAY_WEIGHT": 0.25,        # in mixed mode: chance a slide is a memory
+        "ANNIVERSARY_BOOST": 1,            # shuffle copies of an exact-anniversary photo (1 = off)
         "ON_THIS_DAY_WINDOW_DAYS": 3,      # +- days around today's date, earlier years only
         # Play history and failing-photo quarantine
         "PLAYED_LOG_ENABLED": True,
@@ -111,6 +112,8 @@ class SlideshowConfig:
         "show_countdown_timer": True,
         "show_date_overlay": True,
         "show_location_overlay": True,
+        "ANNIVERSARY_HIGHLIGHT": True,     # exact-anniversary photos get a yellow date box
+        "ANNIVERSARY_FRAME": True,         # ... and a thin yellow frame (photos only)
         "OVERLAY_FONT_SIZE": 72,  # Font size for date/location overlay (12-120)
         
         # Test/Debug settings
@@ -173,7 +176,7 @@ class SlideshowConfig:
         "FORCE_CACHE_REFRESH", "DEBUG_SCALING", "LOGGING_VERBOSE", "PORTRAIT_PHOTO_PAIRING",
         "shuffle_photos", "show_countdown_timer", "show_date_overlay", "show_location_overlay",
         "SMART_SHUFFLE", "SCHEDULE_ENABLED", "SCHEDULE_DISPLAY_SLEEP", "REMOTE_CONTROL_ENABLED",
-        "STALL_RECOVERY_ENABLED", "PLAYED_LOG_ENABLED", "RECENT_SHUFFLE_ENABLED",
+        "STALL_RECOVERY_ENABLED", "PLAYED_LOG_ENABLED", "ANNIVERSARY_HIGHLIGHT", "ANNIVERSARY_FRAME", "RECENT_SHUFFLE_ENABLED",
         "voice_commands_enabled", "AUDIO_ENABLED", "video_test_mode", "video_playback_enabled",
         "video_auto_play", "video_loop", "video_thumbnail_enabled",
     )
@@ -234,6 +237,8 @@ class SlideshowConfig:
             return self._is_int(value) and 1 <= value <= 90
         elif key == "RECENT_SHUFFLE_DAYS":
             return self._is_int(value) and 1 <= value <= 365
+        elif key == "ANNIVERSARY_BOOST":
+            return self._is_int(value) and 1 <= value <= 10
         elif key == "RECENT_SHUFFLE_WEIGHT":
             return self._is_int(value) and 1 <= value <= 10
         elif key == "REMOTE_CONTROL_PORT":

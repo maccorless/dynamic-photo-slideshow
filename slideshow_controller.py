@@ -15,6 +15,7 @@ import threading
 from queue import Queue, Empty
 from typing import Dict, Any, Optional, Tuple, List
 from datetime import datetime
+from anniversary import is_anniversary
 from enum import Enum
 from slideshow_exceptions import DisplayError, NavigationError, SlideshowError
 from slide_timer_manager import SlideTimerManager
@@ -1127,7 +1128,9 @@ class SlideshowController:
             overlays.append({
                 'type': 'date',
                 'text': date_str,
-                'position': 'bottom_right'  # date: bottom-right corner
+                'position': 'bottom_right',  # date: bottom-right corner
+                'highlight': bool(self.config.get('ANNIVERSARY_HIGHLIGHT', True)
+                                  and is_anniversary(video, datetime.now())),
             })
             self.logger.debug(f"[VIDEO-OVERLAY-CREATE] Added date overlay: {date_str}")
         else:

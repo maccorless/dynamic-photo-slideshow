@@ -45,6 +45,18 @@
           "default": true,
           "requires_restart": false
         },
+        "ANNIVERSARY_HIGHLIGHT": {
+          "type": "boolean",
+          "label": "Highlight Anniversaries",
+          "description": "On the exact anniversary of when a photo was taken (same month and day, an earlier year), show its date in a bright yellow box.",
+          "default": true
+        },
+        "ANNIVERSARY_FRAME": {
+          "type": "boolean",
+          "label": "Anniversary Frame",
+          "description": "Also draw a thin yellow frame around anniversary photos (photos only, not videos).",
+          "default": true
+        },
         "OVERLAY_FONT_SIZE": {
           "type": "integer",
           "label": "Overlay Font Size",
@@ -170,6 +182,15 @@
           "min": 0,
           "max": 30,
           "unit": "days"
+        },
+        "ANNIVERSARY_BOOST": {
+          "type": "integer",
+          "label": "Anniversary Boost",
+          "description": "How many times more often an exact-anniversary photo appears per shuffle cycle (1 = no boost). Works with No Repeats only; also applies when the date changes.",
+          "default": 1,
+          "min": 1,
+          "max": 10,
+          "unit": "copies"
         },
         "PLAYED_LOG_ENABLED": {
           "type": "boolean",

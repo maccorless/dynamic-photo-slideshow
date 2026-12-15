@@ -9,8 +9,10 @@ import logging
 import os
 import time
 import threading
+from datetime import datetime
 from typing import Dict, Any, Optional, List, Union
 from PIL import Image, ImageOps
+from anniversary import is_anniversary
 from pyvidplayer2 import Video
 from pyvidplayer2.ffmpeg_reader import FFMPEGReader
 
@@ -549,6 +551,13 @@ class PygameDisplayManager:
         y = (self.screen_height - new_h) // 2
         return (x, y)
     
+    ANNIVERSARY_YELLOW = (255, 221, 0)
+
+    @staticmethod
+    def _today() -> datetime:
+        """Current local time (a seam for tests)."""
+        return datetime.now()
+
     def _add_photo_overlays(self, photo_data: Dict[str, Any], location_string: Optional[str],
                            x: int, y: int, width: int, height: int) -> None:
         """Add date and location overlays to the displayed image.
@@ -564,8 +573,8 @@ class PygameDisplayManager:
             line_spacing = 4
             overlay_font = self._get_font(font_size)
 
-            def _draw_label(text: str, align: str, vert: str) -> None:
-                """Render a (wrapped) white-backed label at the requested edge."""
+            def _draw_label(text: str, align: str, vert: str, bg=(255, 255, 255)) -> None:
+                """Render a (wrapped) label (white box by default) at the requested edge."""
                 lines = self._wrap_overlay_text(text, overlay_font, width - 2 * (margin + padding))
                 surfs = [overlay_font.render(line, True, (0, 0, 0)) for line in lines]
                 if not surfs:
@@ -577,23 +586,29 @@ class PygameDisplayManager:
                 by = y + margin if vert == 'top' else y + height - bh - margin
                 bx = x + (width - bw) // 2 if align == 'center' else x + width - bw - margin
 
-                pygame.draw.rect(self.screen, (255, 255, 255), (bx, by, bw, bh))
+                pygame.draw.rect(self.screen, bg, (bx, by, bw, bh))
                 cy = by + padding
                 for sf in surfs:
                     self.screen.blit(sf, (bx + (bw - sf.get_width()) // 2, cy))
                     cy += lh + line_spacing
+
+            anniversary = is_anniversary(photo_data, self._today())
+            if anniversary and self.config.get('ANNIVERSARY_FRAME', True):
+                pygame.draw.rect(self.screen, self.ANNIVERSARY_YELLOW, (x, y, width, height), 8)
 
             if self.config.get('show_location_overlay', True) and location_string:
                 _draw_label(location_string, align='center', vert='top')
 
             if self.config.get('show_date_overlay', True) and photo_data.get('date_taken'):
                 date_str = photo_data['date_taken'].strftime('%d-%b-%y')
-                _draw_label(date_str, align='right', vert='bottom')
+                highlight = anniversary and self.config.get('ANNIVERSARY_HIGHLIGHT', True)
+                _draw_label(date_str, align='right', vert='bottom',
+                            bg=self.ANNIVERSARY_YELLOW if highlight else (255, 255, 255))
 
         except Exception as e:
             self.logger.error(f"Error adding photo overlays: {e}")
     
-    def _render_margin_overlay(self, text: str, position: str) -> None:
+    def _render_margin_overlay(self, text: str, position: str, highlight: bool = False) -> None:
         """Render overlay text in screen margins using photo overlay styling.
         
         Args:
@@ -620,7 +635,8 @@ class PygameDisplayManager:
                 bg_x = self.screen_width - bg_width - margin
                 bg_y = self.screen_height - bg_height - margin
 
-            pygame.draw.rect(self.screen, (255, 255, 255), (bg_x, bg_y, bg_width, bg_height))
+            pygame.draw.rect(self.screen, self.ANNIVERSARY_YELLOW if highlight else (255, 255, 255),
+                             (bg_x, bg_y, bg_width, bg_height))
             self.screen.blit(text_surface, (bg_x + padding, bg_y + padding))
 
         except Exception as e:
@@ -641,7 +657,7 @@ class PygameDisplayManager:
 
                     # Render date and location overlays using photo styling
                     if overlay_type in ['date', 'location'] and position in ['top_center', 'bottom_right']:
-                        self._render_margin_overlay(text, position)
+                        self._render_margin_overlay(text, position, bool(overlay.get('highlight')))
             
             # Countdown timer - use consistent styling with photos
             if remaining_time != self._last_countdown:

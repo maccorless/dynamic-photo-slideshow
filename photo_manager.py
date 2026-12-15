@@ -19,6 +19,7 @@ try:
 except ImportError:
     osxphotos = None
 
+from anniversary import is_anniversary
 from blocklist import BlockList
 from cache_manager import CacheManager
 from photo_health import PhotoHealth
@@ -83,6 +84,7 @@ class PhotoManager:
         self._refresh_running = False
         self._refresh_thread = None
         self._last_refresh_check = None
+        self._bag_day = None
         self._newest_cache_key = None
         self._newest_cache_value = None
         
@@ -787,17 +789,44 @@ class PhotoManager:
         except (OverflowError, OSError, ValueError, TypeError, AttributeError):
             return False
 
+    def _anniversary_weight(self) -> int:
+        """Shuffle copies of an exact-anniversary photo (1 = no boost)."""
+        try:
+            return max(1, min(10, int(self.config.get('ANNIVERSARY_BOOST', 1))))
+        except (TypeError, ValueError):
+            return 1
+
     def _build_bag(self, cache: List[Dict[str, Any]], start: int = 0) -> List[int]:
-        """Shuffled indices start..len(cache)-1: each once, recent photos `weight` times."""
+        """Shuffled indices start..len(cache)-1: each once; recent and anniversary photos more often
+        (a photo that is both gets the larger of the two weights)."""
         idxs = list(range(start, len(cache)))
         rs = self._recent_settings()
-        if rs:
-            days, weight = rs
+        aw = self._anniversary_weight()
+        if rs or aw > 1:
             now = self._now()
-            idxs += [i for i in range(start, len(cache))
-                     if self._is_recent(cache[i], now, days) for _ in range(weight - 1)]
+            for i in range(start, len(cache)):
+                w = 1
+                if rs and self._is_recent(cache[i], now, rs[0]):
+                    w = rs[1]
+                if aw > 1 and is_anniversary(cache[i], now):
+                    w = max(w, aw)
+                idxs += [i] * (w - 1)
         random.shuffle(idxs)
         return idxs
+
+    def _boost_anniversaries_if_new_day(self, cache: List[Dict[str, Any]]) -> None:
+        """A shuffle cycle can span days: when the date rolls over, mix today's anniversary photos
+        into the remaining bag (extra copies), so they show on their day, not weeks later."""
+        now = self._now()
+        today = now.date()
+        previous, self._bag_day = self._bag_day, today
+        aw = self._anniversary_weight()
+        if previous is None or previous == today or aw <= 1:
+            return
+        for i, p in enumerate(cache):
+            if is_anniversary(p, now) and not self.is_excluded(p):
+                for _ in range(aw):
+                    self._bag.insert(random.randint(0, len(self._bag)), i)
 
     def _refresh_bag(self, cache: List[Dict[str, Any]]) -> None:
         """Keep the shuffle bag consistent with the cache (which only ever grows in place)."""
@@ -807,10 +836,14 @@ class PhotoManager:
             # Different list (filters changed / reload) or it shrank: start a fresh cycle.
             self._bag = self._build_bag(cache)
             self._last_bag_idx = None
+            self._bag_day = self._now().date()
         elif n > self._bag_len:
             # New photos were appended: mix them into the remaining bag at random positions.
             for idx in self._build_bag(cache, self._bag_len):
                 self._bag.insert(random.randint(0, len(self._bag)), idx)
+            self._boost_anniversaries_if_new_day(cache)
+        else:
+            self._boost_anniversaries_if_new_day(cache)
         self._bag_sig, self._bag_len = sig, n
 
     def _next_from_bag(self, cache: List[Dict[str, Any]]) -> int:

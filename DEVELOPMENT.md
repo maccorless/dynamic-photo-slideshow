@@ -67,6 +67,9 @@ To add a setting: add it to `DEFAULT_CONFIG` (+ validation), add it to the schem
 | `RECENT_SHUFFLE_ENABLED` | true | Recent photos appear more often (needs `SMART_SHUFFLE`) |
 | `RECENT_SHUFFLE_DAYS` | 30 | "Recent" = capture date within this many days (1-365) |
 | `RECENT_SHUFFLE_WEIGHT` | 3 | Copies of a recent photo per shuffle cycle (1-10; 1 = off) |
+| `ANNIVERSARY_HIGHLIGHT` | true | A photo taken on today's month/day in an earlier year (`anniversary.py`; Feb 29 counts on Feb 28 in non-leap years) shows its date in a bright yellow box, regardless of On This Day. Photos and videos. |
+| `ANNIVERSARY_FRAME` | true | Also a thin yellow frame around the photo (photos only; each photo of a pair is judged on its own) |
+| `ANNIVERSARY_BOOST` | 1 | Shuffle copies of an anniversary photo (1-10; 1 = off, needs `SMART_SHUFFLE`). A photo that is also recent gets the larger weight, not the product. When the date rolls over mid-cycle, that day's anniversary photos are mixed into the running bag. |
 | `include_unanalyzed_recent_days` | 7 | With a People filter, photos newer than this many days that Photos has not face-scanned yet are also shown (0-365; 0 = off). Faceless photos (scenery, screenshots) match too, so keep it short. On the Settings window's Filters page; applies when Settings closes (the list is reloaded from album + filters, like startup). |
 | `log_level` | INFO | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
 
