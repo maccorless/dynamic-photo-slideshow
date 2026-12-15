@@ -75,6 +75,9 @@ class HeadlessSlideshowTests(unittest.TestCase):
 
     def tearDown(self):
         try:
+            for w in getattr(self, "_extra_windows", []):
+                if w.is_open():
+                    w.hide()
             self.c.is_running = False
             if self.c.current_timer_manager:
                 self.c.current_timer_manager.cancel_all_timers(wait_for_threads=False)
@@ -429,6 +432,105 @@ class HeadlessSlideshowTests(unittest.TestCase):
         self.assertTrue(w._filter_reload_pending)
         entry.set_text("366"); w._handle_integer_change(entry)        # above the allowed maximum
         self.assertEqual(sm.get_setting("filters", "include_unanalyzed_recent_days"), 14)
+
+    # ---- Settings window layout (sidebar, rows, footer) -------------------------------------------
+    def settings_at(self, size):
+        """A Settings window on an off-screen surface of the given size (real schema/config)."""
+        from settings_window import SettingsWindow
+        _, sm = self.open_settings()
+        surf = pygame.Surface(size)
+        surf.fill((90, 120, 160))
+        w = SettingsWindow(surf, sm, self.c)
+        w.show()
+        self._extra_windows = getattr(self, "_extra_windows", []) + [w]   # closed in tearDown
+        return w, sm
+
+    def test_sidebar_has_one_button_per_group_and_each_shows_only_its_settings(self):
+        import pygame_gui
+        w, sm = self.settings_at((1024, 768))
+        groups = list(sm.get_schema()["schema"])
+        self.assertEqual(list(w.nav_buttons), groups)
+        for group in groups:
+            # select the page the way a click on the sidebar does
+            w.handle_event(self.ev(pygame_gui.UI_BUTTON_PRESSED, ui_element=w.nav_buttons[group]))
+            self.assertEqual(w.current_group, group)
+            label = sm.get_schema()["schema"][group]["label"]
+            self.assertEqual(w.page_title.text, label)
+            for name, btn in w.nav_buttons.items():
+                self.assertIn("#nav_selected" if name == group else "#nav_button", btn.object_ids)
+            for key, widget in w.setting_widgets.items():
+                self.assertEqual(bool(widget.visible), key.startswith(group + "."), key)
+            expected = {f"{group}.{s}" for s in sm.get_schema()["schema"][group]["settings"]}
+            self.assertTrue(expected <= set(w.setting_widgets), f"{group}: missing widgets")
+        # Up/Down step through the pages when no text field has focus
+        w.select_group(groups[0])
+        w.handle_event(self.ev(pygame.KEYDOWN, key=pygame.K_DOWN, mod=0, unicode=""))
+        self.assertEqual(w.current_group, groups[1])
+        w.handle_event(self.ev(pygame.KEYDOWN, key=pygame.K_UP, mod=0, unicode=""))
+        self.assertEqual(w.current_group, groups[0])
+
+    def test_toggle_flips_the_setting_and_shows_its_state_in_plain_text(self):
+        import pygame_gui
+        w, sm = self.settings_at((1024, 768))
+        toggle = w.setting_widgets["display.show_date_overlay"]
+        start = sm.get_setting("display", "show_date_overlay")
+        for expected in (not start, start):
+            w.handle_event(self.ev(pygame_gui.UI_BUTTON_PRESSED, ui_element=toggle))
+            self.assertEqual(sm.get_setting("display", "show_date_overlay"), expected)
+            self.assertEqual(self.c.config.get("show_date_overlay"), expected)
+            self.assertEqual(toggle.text, "On" if expected else "Off")
+            self.assertIn("#toggle_on" if expected else "#toggle_off", toggle.object_ids)
+        for key, widget in w.setting_widgets.items():          # no glyphs the font may lack
+            if widget.setting_type == "boolean":
+                self.assertIn(widget.text, ("On", "Off"), key)
+
+    def test_every_page_renders_without_label_warnings_and_the_footer_fits(self):
+        import warnings
+        for size in ((1024, 768), (1440, 900)):
+            with self.subTest(size=size), warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                w, _ = self.settings_at(size)
+                for group in list(w.pages):
+                    w.select_group(group)
+                    w.update(0.05); w.draw()
+                w._notify("Slideshow Interval: use 1 to 86400 (kept 10)")
+                w.update(0.05); w.draw()
+                too_small = [str(c.message) for c in caught if "Label Rect is too small" in str(c.message)]
+                self.assertEqual(too_small, [])
+                screen = pygame.Rect(0, 0, *size)
+                win = w.window.rect
+                self.assertTrue(screen.contains(win), f"window {win} outside the screen")
+                self.assertLessEqual(win.width, 1100); self.assertLessEqual(win.height, 760)
+                for el in (w.done_button, w.status_label):
+                    self.assertTrue(win.contains(el.rect), f"{el.rect} not inside the window {win}")
+                self.assertEqual(w.done_button.text, "Done")
+                for page in w.pages.values():
+                    self.assertLessEqual(page.rect.bottom, w.done_button.rect.top)
+                w.hide()
+
+    def test_rows_show_description_unit_and_restart_tag(self):
+        w, sm = self.settings_at((1024, 768))
+        for group, gd in sm.get_schema()["schema"].items():
+            for name, s in gd["settings"].items():
+                parts = w.row_parts[f"{group}.{name}"]
+                self.assertEqual(parts["title"].text, s["label"])
+                shown = " ".join(lbl.text for lbl in parts["desc"])
+                self.assertEqual(shown.split(), s["description"].split(), f"{name}: description")
+                if s.get("unit") and s["type"] in ("integer", "float"):
+                    self.assertEqual(parts["unit"].text, s["unit"])
+                self.assertEqual("tag" in parts, bool(s.get("requires_restart")), name)
+                if "tag" in parts:
+                    self.assertEqual(parts["tag"].text, "Restart needed")
+                    self.assertFalse(parts["title"].text.endswith("*"))
+
+    def test_done_and_escape_close_the_window(self):
+        import pygame_gui
+        w, _ = self.settings_at((1024, 768))
+        w.handle_event(self.ev(pygame_gui.UI_BUTTON_PRESSED, ui_element=w.done_button))
+        self.assertFalse(w.is_open())
+        w.show()
+        w.handle_event(self.ev(pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0, unicode="\x1b"))
+        self.assertFalse(w.is_open())
 
     # ---- video: non-blocking playback ------------------------------------------------------------
     def make_clip(self, seconds=2.0):

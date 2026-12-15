@@ -39,7 +39,13 @@ Three places must agree, and a test enforces it (`tests/test_settings_schema.py`
 2. `config_schema.json` (what the Settings window shows: type, range, default, `requires_restart`)
 3. The live file `~/.photo_slideshow_config.json` (flat keys; unknown keys are preserved on save; a corrupt file is moved to `*.corrupt-<time>` and defaults are used)
 
-To add a setting: add it to `DEFAULT_CONFIG` (+ validation), add it to the schema with the **same default**, add a test if it has behavior. Settings the app only reads at startup get `"requires_restart": true` (shown with `*`).
+To add a setting: add it to `DEFAULT_CONFIG` (+ validation), add it to the schema with the **same default**, add a test if it has behavior. Settings the app only reads at startup get `"requires_restart": true` (shown with a "Restart needed" tag).
+
+### The Settings window (`settings_window.py`)
+- **Layout**, computed from the real screen size when it opens: the window is ~85% of the screen, capped at 1100x760 and centred. A left sidebar has one button per schema group (`label`; "Voice Commands" shortens to "Voice" only if it does not fit); Up/Down switch pages when no text field has focus. The right side shows the selected group's page: a large title, then one row per setting in a scrolling container (scrollbar appears when needed). A row is the label (bold), the schema `description` wrapped underneath in muted text, the control in a fixed right-hand column with the schema `unit` next to numbers, and a "Restart needed" tag for `requires_restart`. Booleans are On/Off toggle buttons (plain text, no glyphs), enums are dropdowns (they open upwards when the list would not fit below), other types are text fields with the same validation as before. The footer holds the status line (bad input, value restored) and the Done button; Esc also closes. The Display page ends with the read-only "Newest photo taken ... last check: ..." line.
+- Every page is built when the window opens (so `setting_widgets` has every `"group.setting"`); only the selected one is visible. `select_group(name)` switches pages.
+- **Theme**: `settings_theme.json` (pygame_gui theme; dark palette, accent `#4f8cff`, bundled `noto_sans` font only, so nothing depends on system fonts). Object ids used by the code: `#settings_window`, `#sidebar`, `#nav_button`/`#nav_selected`, `#page_title`, `#setting_title`, `#setting_desc`, `#unit_label`, `#restart_tag`, `#toggle_on`/`#toggle_off`, `#setting_entry`, `#setting_dropdown`, `#divider`, `#info_text`, `#status_label`, `#done_button`.
+- **Render tool**: `venv/bin/python scripts/render_settings.py OUT_DIR [--size WxH]` renders every page (plus a scrolled page, a flipped toggle, open dropdowns and a validation error) to PNGs headlessly, with temp dirs and an isolated config; it exits 1 if pygame_gui warns that a label is too small. Check 1024x768 and 1440x900 after layout or theme changes; `tests/test_integration_headless.py` checks the same things automatically.
 
 ### Settings added with the recent feature batch
 | Key | Default | Meaning |
@@ -61,7 +67,7 @@ To add a setting: add it to `DEFAULT_CONFIG` (+ validation), add it to the schem
 | `RECENT_SHUFFLE_ENABLED` | true | Recent photos appear more often (needs `SMART_SHUFFLE`) |
 | `RECENT_SHUFFLE_DAYS` | 30 | "Recent" = capture date within this many days (1-365) |
 | `RECENT_SHUFFLE_WEIGHT` | 3 | Copies of a recent photo per shuffle cycle (1-10; 1 = off) |
-| `include_unanalyzed_recent_days` | 7 | With a People filter, photos newer than this many days that Photos has not face-scanned yet are also shown (0-365; 0 = off). Faceless photos (scenery, screenshots) match too, so keep it short. In the Settings window's Filters tab; applies when Settings closes (the list is reloaded from album + filters, like startup). |
+| `include_unanalyzed_recent_days` | 7 | With a People filter, photos newer than this many days that Photos has not face-scanned yet are also shown (0-365; 0 = off). Faceless photos (scenery, screenshots) match too, so keep it short. On the Settings window's Filters page; applies when Settings closes (the list is reloaded from album + filters, like startup). |
 | `log_level` | INFO | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
 
 ## Controls
