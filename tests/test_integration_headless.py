@@ -418,6 +418,17 @@ class HeadlessSlideshowTests(unittest.TestCase):
         self.assertNotIn("at startup", line)
         self.assertRegex(line, r"last check: [A-Z][a-z]{2} \d{1,2}, \d{4} \d{1,2}:\d{2} [AP]M")
 
+    def test_picker_diagnostics_describe_the_state_and_never_raise(self):
+        self.show_next()
+        line = self.c._picker_diagnostics()
+        self.assertIn(f"photos={len(self.pm.photos_cache)}", line)
+        for part in ("bag=", "last_pick=", "candidate=", "staged="):
+            self.assertIn(part, line)
+        self.pm.photos_cache = None
+        self.assertIn("photos=None", self.c._picker_diagnostics())
+        self.c.photo_manager = None
+        self.assertIsInstance(self.c._picker_diagnostics(), str)
+
     def test_unanalyzed_window_setting_is_in_the_filters_tab_and_applies_live(self):
         self.show_next()
         app, sm = self.open_settings()

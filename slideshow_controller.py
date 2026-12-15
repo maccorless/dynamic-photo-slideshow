@@ -184,7 +184,7 @@ class SlideshowController:
         while True:
             slide = self._determine_next_slide(direction)
             if not slide:
-                self.logger.error("Failed to determine next slide")
+                self.logger.error(f"Failed to determine next slide ({self._picker_diagnostics()})")
                 self._schedule_retry_advance()      # the retry was cleared above; keep one pending
                 return False
 
@@ -198,6 +198,22 @@ class SlideshowController:
             skips += 1
             self.logger.warning(f"Slide failed to display, auto-skipping (attempt {skips}/{max_skips})")
             direction = Direction.NEXT
+
+    def _picker_diagnostics(self) -> str:
+        """One-line state of the photo picker, for the 'could not pick a slide' error. Never raises."""
+        try:
+            pm = self.photo_manager
+            cache = getattr(pm, 'photos_cache', None)
+            bag = getattr(pm, '_bag', None)
+            return (f"history_pos={getattr(self, 'history_position', '?')}, "
+                    f"photos={len(cache) if cache is not None else 'None'}, "
+                    f"bag={len(bag) if bag is not None else 'None'}, "
+                    f"last_pick={getattr(pm, '_last_bag_idx', '?')}, "
+                    f"candidate={'set' if getattr(self, '_next_candidate', None) else 'none'}, "
+                    f"refresh_running={getattr(pm, '_refresh_running', '?')}, "
+                    f"staged={'yes' if getattr(pm, '_staged_cache', None) else 'no'}")
+        except Exception as e:
+            return f"diagnostics unavailable: {e}"
 
     def _schedule_retry_advance(self) -> None:
         """Every candidate in a row failed: try again later (5, 15, 60, 300 s) so the show can't stall."""
